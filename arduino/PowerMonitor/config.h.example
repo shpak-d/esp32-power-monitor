@@ -1,0 +1,42 @@
+#pragma once
+
+#include <stdint.h>
+#include <stddef.h>
+
+// Скопіюйте цей файл у include/config.h та заповніть секрети.
+// Порожні значення дозволяють зібрати прошивку й перевірити ADC без мережі.
+namespace Config {
+constexpr char WIFI_SSID[] = "";
+constexpr char WIFI_PASSWORD[] = "";
+// Резервна мережа 2,4 ГГц. Порожній SSID вимикає резервування.
+constexpr char WIFI_BACKUP_SSID[] = "";
+constexpr char WIFI_BACKUP_PASSWORD[] = "";
+constexpr char TELEGRAM_BOT_TOKEN[] = "";
+constexpr char TELEGRAM_CHAT_ID[] = "";  // Рядок; для групи зазвичай від'ємний.
+
+constexpr uint8_t ADC_PIN = 4;
+constexpr uint32_t ADC_SAMPLE_INTERVAL_MS = 200;
+constexpr uint8_t ADC_SAMPLES = 8;  // Усереднення в межах одного вимірювання.
+// Пороги у мілівольтах НА GPIO4, а не на вході 5 В.
+constexpr uint32_t POWER_OFF_THRESHOLD_MV = 800;
+constexpr uint32_t POWER_ON_THRESHOLD_MV = 1300;
+constexpr uint32_t POWER_DEBOUNCE_MS = 2000;
+constexpr uint32_t SERIAL_DIAGNOSTIC_INTERVAL_MS = 5000;
+
+constexpr size_t EVENT_QUEUE_CAPACITY = 32;
+constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 15000;
+constexpr uint32_t TELEGRAM_RETRY_MIN_MS = 3000;
+constexpr uint32_t TELEGRAM_RETRY_MAX_MS = 300000;
+constexpr uint32_t TELEGRAM_SEND_INTERVAL_MS = 1200;
+constexpr uint32_t TELEGRAM_DELAY_NOTICE_MS = 30000;
+constexpr uint16_t HTTP_CONNECT_TIMEOUT_MS = 5000;
+constexpr uint16_t HTTP_READ_TIMEOUT_MS = 5000;
+constexpr uint32_t TLS_HANDSHAKE_TIMEOUT_S = 8;
+constexpr uint32_t TELEGRAM_TASK_STACK_BYTES = 12288;
+
+// SNTP потрібен для TLS та зіставлення збереженого часу між перезапусками.
+// У межах одного запуску тривалість рахується за millis().
+// У локальній мережі без доступу до цих серверів задайте доступний сервер часу.
+constexpr char NTP_SERVER_1[] = "pool.ntp.org";
+constexpr char NTP_SERVER_2[] = "time.cloudflare.com";
+}  // Простір налаштувань.

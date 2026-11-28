@@ -1,0 +1,9 @@
+#pragma once
+
+// Скопіюйте в config.ota.h поруч із цим файлом.
+// Порожній пароль вимикає OTA. Використовуйте окремий пароль щонайменше з 12 символів.
+// Локальна версія з паролем виключена з Git.
+namespace OtaConfig {
+constexpr char USERNAME[] = "admin";
+constexpr char PASSWORD[] = "";
+}

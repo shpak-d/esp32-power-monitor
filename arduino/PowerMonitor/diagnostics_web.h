@@ -1,0 +1,319 @@
+#pragma once
+
+#include <ArduinoJson.h>
+#include <ESPmDNS.h>
+#include <WiFi.h>
+#include <esp_http_server.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
+#include <stdlib.h>
+#include "diagnostics.h"
+#include "diagnostics_page.h"
+#include "ota_update.h"
+
+// HTTP працює у власному завданні ESP-IDF. Повільний телефон не затримує ADC.
+class DiagnosticWeb {
+ public:
+  DiagnosticWeb(DiagnosticLog &log, DiagnosticSnapshot &snapshot) : log_(log), snapshot_(snapshot), ota_(log) {}
+
+  bool otaEnabled() const { return ota_.enabled(); }
+  bool otaBusy() { return ota_.busy(); }
+  void pollOta() { ota_.pollRestart(); }
+
+  bool begin() {
+    if (connectionChanges_ == nullptr) {
+      connectionChanges_ = xQueueCreate(1, sizeof(bool));
+      if (connectionChanges_ == nullptr) return false;
+      if (xTaskCreate(controlTask, "web-control", 6144, this, 1, nullptr) != pdPASS) {
+        vQueueDelete(connectionChanges_);
+        connectionChanges_ = nullptr;
+        return false;
+      }
+    }
+    const bool connected = true;
+    return xQueueOverwrite(connectionChanges_, &connected) == pdTRUE;
+  }
+
+  void disconnected() {
+    if (connectionChanges_ != nullptr) {
+      const bool connected = false;
+      xQueueOverwrite(connectionChanges_, &connected);
+    }
+  }
+
+  bool ready() {
+    portENTER_CRITICAL(&stateMux_);
+    const bool result = ready_;
+    portEXIT_CRITICAL(&stateMux_);
+    return result;
+  }
+
+ private:
+  void setReady(bool value) {
+    portENTER_CRITICAL(&stateMux_);
+    ready_ = value;
+    portEXIT_CRITICAL(&stateMux_);
+  }
+
+  static void controlTask(void *context) {
+    static_cast<DiagnosticWeb *>(context)->controlLoop();
+  }
+
+  void controlLoop() {
+    bool connected = false;
+    bool retry = false;
+    for (;;) {
+      const BaseType_t received = xQueueReceive(connectionChanges_, &connected,
+                                                retry ? pdMS_TO_TICKS(5000) : portMAX_DELAY);
+      if (received != pdTRUE && !retry) continue;
+      retry = false;
+      // Закриваємо з'єднання старої мережі поза основним циклом вимірювання.
+      // Навіть якщо проміжна подія втрати Wi-Fi вже замінена новою, сервер перезапускається.
+      setReady(false);
+      MDNS.end();
+      if (server_ != nullptr) {
+        httpd_stop(server_);
+        server_ = nullptr;
+      }
+      if (!connected || WiFi.status() != WL_CONNECTED) {
+        log_.println("[Журнал] Сервер зупинено після втрати Wi-Fi; журнал у RAM збережено.");
+        continue;
+      }
+      if (!startServer()) {
+        log_.println("[Журнал] Не вдалося запустити HTTP-сервер; повтор через 5 с. ADC і Telegram працюють далі.");
+        retry = true;
+        continue;
+      }
+      setReady(true);
+      log_.printf("[Журнал] Сервер готовий: http://%s/\n", WiFi.localIP().toString().c_str());
+      if (MDNS.begin("esp-light")) {
+        MDNS.addService("http", "tcp", 80);
+        log_.println("[Журнал] Додаткова адреса: http://esp-light.local/");
+      } else {
+        log_.println("[Журнал] mDNS недоступний; використайте числову IP-адресу.");
+      }
+    }
+  }
+
+  bool startServer() {
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.server_port = 80;
+    config.task_priority = 1;
+    config.stack_size = 8192;
+    config.max_open_sockets = 3;
+    config.lru_purge_enable = true;
+    config.recv_wait_timeout = 2;
+    config.send_wait_timeout = 2;
+    if (httpd_start(&server_, &config) != ESP_OK) return false;
+    const char *paths[] = {"/", "/api/status", "/api/logs", "/logs.txt", "/api/update", "/history.json"};
+    esp_err_t (*handlers[])(httpd_req_t *) = {pageHandler, statusHandler, logsHandler, downloadHandler, updateHandler, historyHandler};
+    for (size_t i = 0; i < 6; ++i) {
+      httpd_uri_t uri{};
+      uri.uri = paths[i];
+      uri.method = i == 4 ? HTTP_POST : HTTP_GET;
+      uri.handler = handlers[i];
+      uri.user_ctx = this;
+      if (httpd_register_uri_handler(server_, &uri) != ESP_OK) {
+        httpd_stop(server_);
+        server_ = nullptr;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static DiagnosticWeb &self(httpd_req_t *request) {
+    return *static_cast<DiagnosticWeb *>(request->user_ctx);
+  }
+
+  static void headers(httpd_req_t *request, const char *type) {
+    httpd_resp_set_type(request, type);
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(request, "X-Content-Type-Options", "nosniff");
+  }
+
+  static esp_err_t pageHandler(httpd_req_t *request) {
+    headers(request, "text/html; charset=utf-8");
+    return httpd_resp_send(request, DIAGNOSTICS_PAGE, sizeof(DIAGNOSTICS_PAGE) - 1);
+  }
+
+  static esp_err_t statusHandler(httpd_req_t *request) {
+    const DiagnosticStatus status = self(request).snapshot_.read();
+    JsonDocument doc;
+    doc["session"] = status.sessionId;
+    doc["boot"] = status.bootId;
+    doc["uptime_ms"] = status.uptimeMs;
+    doc["power"] = status.power;
+    doc["pending"] = status.pending;
+    doc["power_known"] = status.powerKnown;
+    doc["adc_mv"] = status.adcMv;
+    doc["adc_raw"] = status.adcRaw;
+    doc["off_mv"] = status.offThresholdMv;
+    doc["on_mv"] = status.onThresholdMv;
+    doc["debounce_ms"] = status.debounceMs;
+    doc["reset"] = status.resetReason;
+    doc["wifi"] = status.wifiConnected;
+    doc["rssi"] = status.rssi;
+    doc["ip"] = status.ip;
+    doc["time_ready"] = status.timeReady;
+    doc["telegram"] = status.telegramStatus;
+    doc["telegram_configured"] = status.telegramConfigured;
+    doc["telegram_in_flight"] = status.telegramInFlight;
+    doc["http"] = status.lastHttpCode;
+    doc["api"] = status.lastApiCode;
+    doc["last_sent_event"] = status.lastSentEvent;
+    doc["next_attempt_ms"] = status.nextAttemptInMs;
+    doc["queued"] = status.pendingEvents;
+    doc["dropped"] = status.droppedEvents;
+    doc["free_heap"] = status.freeHeap;
+    doc["history_available"] = status.historyAvailable;
+    doc["previous_valid"] = status.previousValid;
+    doc["previous_boot"] = status.previousBoot;
+    doc["previous_power"] = status.previousPower;
+    doc["previous_adc_mv"] = status.previousAdcMv;
+    doc["previous_uptime_ms"] = status.previousUptimeMs;
+    doc["previous_queued"] = status.previousPendingEvents;
+    doc["current_period"] = status.currentPeriod;
+    doc["last_period"] = status.lastPeriod;
+    doc["history_interval_ms"] = status.historyIntervalMs;
+    doc["history_age_ms"] = status.historyAgeMs;
+    doc["history_clock_ready"] = status.historyClockReady;
+    doc["history_saved_this_boot"] = status.historySavedThisBoot;
+    doc["ota_enabled"] = self(request).otaEnabled();
+    doc["ota_busy"] = self(request).otaBusy();
+    doc["ota_max_bytes"] = ESP.getFreeSketchSpace();
+    doc["ota_timeout_ms"] = OtaUpdate::timeoutMs();
+    String body;
+    serializeJson(doc, body);
+    headers(request, "application/json; charset=utf-8");
+    return httpd_resp_send(request, body.c_str(), body.length());
+  }
+
+  static esp_err_t updateHandler(httpd_req_t *request) {
+    return self(request).ota_.handle(request);
+  }
+
+  static esp_err_t historyHandler(httpd_req_t *request) {
+    const DiagnosticStatus status = self(request).snapshot_.read();
+    JsonDocument doc;
+    doc["storage"] = "NVS";
+    doc["version"] = 2;
+    doc["checkpoint_interval_ms"] = status.historyIntervalMs;
+    doc["last_save_age_ms"] = status.historyAgeMs;
+    doc["saved_this_boot"] = status.historySavedThisBoot;
+    doc["clock_ready"] = status.historyClockReady;
+    doc["current_state"] = status.power;
+    doc["current_period"] = status.currentPeriod;
+    doc["last_completed_period"] = status.lastPeriod;
+    doc["stored"]["valid"] = status.storedTimingValid;
+    doc["stored"]["boot"] = status.storedBoot;
+    doc["stored"]["state"] = status.storedPower;
+    doc["stored"]["uptime_ms"] = status.storedUptimeMs;
+    doc["stored"]["start_earliest_utc_ms"] = status.storedStartEarliestUtcMs;
+    doc["stored"]["start_latest_utc_ms"] = status.storedStartLatestUtcMs;
+    doc["stored"]["last_observed_utc_ms"] = status.storedObservedUtcMs;
+    doc["stored"]["observed_minimum_ms"] = status.storedMinimumMs;
+    doc["note"] = "Після перезапуску тривалість може бути діапазоном або нижньою межею. Час, коли ESP не працювала, не вимірюється її лічильником.";
+    String body;
+    serializeJson(doc, body);
+    headers(request, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(request, "Content-Disposition", "attachment; filename=esp-power-history.json");
+    return httpd_resp_send(request, body.c_str(), body.length());
+  }
+
+  static esp_err_t logsHandler(httpd_req_t *request) {
+    uint64_t after = 0;
+    const size_t queryLength = httpd_req_get_url_query_len(request);
+    if (queryLength > 0) {
+      char query[64];
+      char value[24];
+      if (queryLength >= sizeof(query) ||
+          httpd_req_get_url_query_str(request, query, sizeof(query)) != ESP_OK) {
+        return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Завеликий запит");
+      }
+      if (httpd_query_key_value(query, "after", value, sizeof(value)) == ESP_OK) {
+        if (value[0] == '\0' || strlen(value) > 20) {
+          return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Некоректний номер запису");
+        }
+        for (const char *p = value; *p != '\0'; ++p) {
+          if (*p < '0' || *p > '9') {
+            return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Некоректний номер запису");
+          }
+        }
+        after = strtoull(value, nullptr, 10);
+      }
+    }
+
+    DiagnosticLog &log = self(request).log_;
+    const uint64_t last = log.latest();
+    uint64_t first = last >= DiagnosticLog::CAPACITY ? last - DiagnosticLog::CAPACITY + 1 : 1;
+    // Перший екран отримує короткий хвіст. Повний журнал є в /logs.txt.
+    if (after == 0 && last > 32 && first < last - 31) first = last - 31;
+    char chunk[1024];
+    snprintf(chunk, sizeof(chunk), "{\"first\":%" PRIu64 ",\"last\":%" PRIu64 ",\"entries\":[", first, last);
+    headers(request, "application/json; charset=utf-8");
+    if (httpd_resp_send_chunk(request, chunk, strlen(chunk)) != ESP_OK) return ESP_FAIL;
+    bool comma = false;
+    String batch;
+    batch.reserve(2048);
+    const uint64_t start = after >= last ? last + 1 : (after < first ? first : after + 1);
+    for (uint64_t sequence = start; sequence <= last; ++sequence) {
+      DiagnosticLog::Entry entry;
+      if (!log.read(sequence, entry)) continue;
+      JsonDocument doc;
+      doc["seq"] = entry.sequence;
+      doc["ms"] = entry.uptimeMs;
+      doc["text"] = entry.text;
+      String encoded;
+      serializeJson(doc, encoded);
+      if (batch.length() + encoded.length() + 1 > 2048 && batch.length() != 0) {
+        if (httpd_resp_send_chunk(request, batch.c_str(), batch.length()) != ESP_OK) return ESP_FAIL;
+        batch = "";
+      }
+      if (comma) batch += ',';
+      batch += encoded;
+      comma = true;
+    }
+    if (batch.length() != 0 && httpd_resp_send_chunk(request, batch.c_str(), batch.length()) != ESP_OK) return ESP_FAIL;
+    if (httpd_resp_send_chunk(request, "]}", 2) != ESP_OK) return ESP_FAIL;
+    return httpd_resp_send_chunk(request, nullptr, 0);
+  }
+
+  static esp_err_t downloadHandler(httpd_req_t *request) {
+    DiagnosticWeb &web = self(request);
+    const DiagnosticStatus status = web.snapshot_.read();
+    char chunk[2560];
+    snprintf(chunk, sizeof(chunk),
+             "Монітор електропостачання ESP32-C3\nЗапуск №%" PRIu32 "; час роботи=%" PRIu64 " мс\n"
+             "Причина запуску: %s\nСтан: %s; ADC=%" PRIu32 " мВ; пороги=%" PRIu32 "/%" PRIu32 " мВ\n"
+             "Telegram: %s; HTTP=%" PRId32 "; API=%" PRId32 "; черга=%" PRIu32 "; втрачено=%" PRIu32 "\n"
+             "Попередній запис: %s; запуск №%" PRIu32 "; стан=%s; ADC=%" PRIu32 " мВ; час=%" PRIu64 " мс\n"
+             "Поточний період: %s\nПопередній завершений період: %s\nЗапис історії кожні %" PRIu32 " мс; UTC=%s\n\n",
+             status.bootId, status.uptimeMs, status.resetReason, status.power, status.adcMv,
+             status.offThresholdMv, status.onThresholdMv, status.telegramStatus, status.lastHttpCode,
+             status.lastApiCode, status.pendingEvents, status.droppedEvents,
+             status.previousValid ? "є" : "немає", status.previousBoot, status.previousPower,
+             status.previousAdcMv, status.previousUptimeMs, status.currentPeriod, status.lastPeriod,
+             status.historyIntervalMs, status.historyClockReady ? "синхронізовано" : "очікується");
+    headers(request, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(request, "Content-Disposition", "attachment; filename=esp-light-log.txt");
+    if (httpd_resp_send_chunk(request, chunk, strlen(chunk)) != ESP_OK) return ESP_FAIL;
+    const uint64_t last = web.log_.latest();
+    const uint64_t first = last >= DiagnosticLog::CAPACITY ? last - DiagnosticLog::CAPACITY + 1 : 1;
+    for (uint64_t sequence = first; sequence <= last; ++sequence) {
+      DiagnosticLog::Entry entry;
+      if (!web.log_.read(sequence, entry)) continue;
+      snprintf(chunk, sizeof(chunk), "[%" PRIu64 " мс] %s\n", entry.uptimeMs, entry.text);
+      if (httpd_resp_send_chunk(request, chunk, strlen(chunk)) != ESP_OK) return ESP_FAIL;
+    }
+    return httpd_resp_send_chunk(request, nullptr, 0);
+  }
+
+  DiagnosticLog &log_;
+  DiagnosticSnapshot &snapshot_;
+  httpd_handle_t server_ = nullptr;
+  QueueHandle_t connectionChanges_ = nullptr;
+  portMUX_TYPE stateMux_ = portMUX_INITIALIZER_UNLOCKED;
+  bool ready_ = false;
+  OtaUpdate ota_;
+};

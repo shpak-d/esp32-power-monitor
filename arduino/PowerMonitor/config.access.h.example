@@ -1,0 +1,9 @@
+#pragma once
+
+// Скопіюйте у config.access.h. Ідентифікатори залишаються лише локально.
+namespace AccessConfig {
+// Особистий числовий Telegram user_id власника. Не змінюється командами бота.
+constexpr char ADMIN_USER_ID[] = "";
+// Особистий chat_id другого користувача. Він спочатку має надіслати боту /start.
+constexpr char USER_CHAT_ID[] = "";
+}
