@@ -54,22 +54,31 @@ inline void estimate(const PowerTiming::Estimate &value, char *text, size_t capa
 }
 
 inline void message(EventType event, const PowerTiming::Estimate &period, bool havePeriod,
-                    char *text, size_t capacity) {
+                    char *text, size_t capacity, bool afterRestart = false) {
   if (event == EventType::StartupPresent) {
-    snprintf(text, capacity, "🟢 Електропостачання увімкнено.");
+    snprintf(text, capacity, "🟢 Електропостачання є.\nМонітор запущено.");
     return;
   }
+  // Середина широкого діапазону після скидання не є виміряною тривалістю.
+  PowerTiming::Estimate displayed = period;
+  if (period.precision == PowerTiming::Precision::Range) {
+    displayed = PowerTiming::Estimate(period.minimumMs > 0 ? PowerTiming::Precision::Minimum
+                                                          : PowerTiming::Precision::Unknown,
+                                      period.minimumMs);
+    afterRestart = true;
+  }
+  const char *note = afterRestart ? "\nESP перезапускалася; повна тривалість невідома." : "";
   const char *heading = event == EventType::PowerLost ? "🔴 Електропостачання вимкнено."
                                                       : "🟢 Електропостачання відновлено.";
-  if (!havePeriod || period.precision == PowerTiming::Precision::Unknown) {
-    snprintf(text, capacity, "%s\n%s", heading, event == EventType::PowerLost
-                 ? "Тривалість попереднього періоду невідома." : "Тривалість відключення невідома.");
+  if (!havePeriod || displayed.precision == PowerTiming::Precision::Unknown) {
+    snprintf(text, capacity, "%s\n%s%s", heading, event == EventType::PowerLost
+                 ? "Тривалість попереднього періоду невідома." : "Тривалість відключення невідома.", note);
     return;
   }
   char formatted[160];
-  estimate(period, formatted, sizeof(formatted));
-  snprintf(text, capacity, "%s\n%s%s.", heading,
-           event == EventType::PowerLost ? "Перед цим живлення було: " : "Тривалість відключення: ", formatted);
+  estimate(displayed, formatted, sizeof(formatted));
+  snprintf(text, capacity, "%s\n%s%s.%s", heading,
+           event == EventType::PowerLost ? "Перед цим живлення було: " : "Тривалість відключення: ", formatted, note);
 }
 
 }  // Короткі повідомлення для Telegram.

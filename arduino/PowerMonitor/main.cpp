@@ -19,6 +19,9 @@
 #include "history_config.h"
 #include "notification_text.h"
 #include "telegram_access.h"
+#include "telegram_subscription.h"
+#include "telegram_delivery.h"
+#include "time_config.h"
 #include "wifi_failover.h"
 
 #if __has_include("config.access.h")
@@ -55,6 +58,27 @@ DiagnosticSnapshot diagnosticSnapshot;
 BackupWifiSettings backupWifiSettings;
 DiagnosticWeb diagnosticWeb(Log, diagnosticSnapshot, backupWifiSettings);
 RestartHistory restartHistory;
+TelegramSubscription userSubscription;
+portMUX_TYPE subscriptionMux = portMUX_INITIALIZER_UNLOCKED;
+bool userSubscribed = false;
+
+bool userIsSubscribed() {
+  portENTER_CRITICAL(&subscriptionMux);
+  const bool active = userSubscribed;
+  portEXIT_CRITICAL(&subscriptionMux);
+  return active;
+}
+
+// Викликається тільки мережевим завданням; читання в loop бере лише прапорець RAM.
+void setUserSubscribed(bool active) {
+  const bool saved = userSubscription.setActive(active);
+  portENTER_CRITICAL(&subscriptionMux);
+  userSubscribed = active;
+  portEXIT_CRITICAL(&subscriptionMux);
+  Log.println(active ? "[Telegram] Другий користувач активував сповіщення через /start."
+                     : "[Telegram] Доставку другому користувачу призупинено до нового /start.");
+  if (!saved) Log.println("[Telegram] Підписка діє лише в RAM: запис NVS не підтверджено.");
+}
 
 // Кореневий сертифікат Go Daddy G2, чинний до 31.12.2037.
 // Джерело: https://certs.godaddy.com/repository/gdroot-g2.crt
@@ -189,6 +213,7 @@ class EventQueue {
   const PowerEvent &front() const { return events_[0]; }
   size_t size() const { return count_; }
   uint32_t dropped() const { return dropped_; }
+  void clear() { count_ = 0; }
 
  private:
   void erase(size_t index) {
@@ -217,6 +242,8 @@ struct TelegramResult {
   uint8_t recipient = 0;
   uint32_t eventId = 0;
   bool success = false;
+  bool deliveryUncertain = false;
+  bool recipientUnavailable = false;
   SendError error = SendError::None;
   int httpCode = 0;
   int apiCode = 0;
@@ -242,10 +269,13 @@ EventQueue &recipientQueue(uint8_t recipient) { return recipient == 0 ? events :
 const char *recipientChat(uint8_t recipient) {
   return recipient == 0 ? Config::TELEGRAM_CHAT_ID : AccessConfig::USER_CHAT_ID;
 }
-bool recipientEnabled(uint8_t recipient) {
+bool recipientConfigured(uint8_t recipient) {
   if (recipient == 0) return strlen(Config::TELEGRAM_CHAT_ID) != 0;
   return TelegramAccess::privateId(AccessConfig::USER_CHAT_ID) != 0 &&
          TelegramAccess::privateId(AccessConfig::USER_CHAT_ID) != TelegramAccess::privateId(Config::TELEGRAM_CHAT_ID);
+}
+bool recipientEnabled(uint8_t recipient) {
+  return recipientConfigured(recipient) && (recipient == 0 || userIsSubscribed());
 }
 size_t pendingEvents() { return events.size() + userEvents.size(); }
 QueueHandle_t telegramJobs = nullptr;
@@ -275,6 +305,7 @@ uint32_t lastSentEvent = 0;
 int lastTelegramHttp = 0;
 int lastTelegramApi = 0;
 bool lastTelegramFailed = false;
+uint32_t unconfirmedEvents = 0;
 char lastTelegramStatus[192] = "Спроб надсилання ще не було";
 bool historyDirty = false;
 uint64_t lastHistorySaveMs = 0;
@@ -339,7 +370,8 @@ String estimateText(const PowerTiming::Period &period, const PowerTiming::Clock 
 String eventText(const PowerEvent &event, const PowerTiming::Clock &clock) {
   char text[512];
   NotificationText::message(event.type, event.previousPeriod.estimate(clock),
-                            event.previousPeriodAvailable, text, sizeof(text));
+                            event.previousPeriodAvailable, text, sizeof(text),
+                            event.detectedAfterRestart || event.previousPeriod.crossesRestart);
   return String(text);
 }
 
@@ -361,7 +393,10 @@ TelegramResult telegramRequest(const char *method, JsonDocument &request, JsonDo
   client.setHandshakeTimeout(Config::TLS_HANDSHAKE_TIMEOUT_S);
   HTTPClient http;
   http.setConnectTimeout(Config::HTTP_CONNECT_TIMEOUT_MS);
-  http.setTimeout(Config::HTTP_READ_TIMEOUT_MS);
+  const bool sendingMessage = strcmp(method, "sendMessage") == 0;
+  const uint16_t readTimeout = sendingMessage && Config::HTTP_READ_TIMEOUT_MS < TelegramDelivery::RESPONSE_TIMEOUT_MS
+      ? TelegramDelivery::RESPONSE_TIMEOUT_MS : Config::HTTP_READ_TIMEOUT_MS;
+  http.setTimeout(readTimeout);
   http.setReuse(false);
   http.useHTTP10(true);  // Дає звичайний потік JSON без chunked-кодування.
   const String url = String("https://api.telegram.org/bot") + Config::TELEGRAM_BOT_TOKEN + "/" + method;
@@ -373,6 +408,7 @@ TelegramResult telegramRequest(const char *method, JsonDocument &request, JsonDo
   result.httpCode = http.POST(body);
   if (result.httpCode <= 0) {
     result.error = SendError::Transport;
+    result.deliveryUncertain = sendingMessage && TelegramDelivery::uncertainSend(result.httpCode, false);
     http.end();
     return result;
   }
@@ -380,18 +416,24 @@ TelegramResult telegramRequest(const char *method, JsonDocument &request, JsonDo
   // Фільтр не зберігає весь об'єкт повідомлення та відбитий у відповіді текст.
   filter["ok"] = true;
   filter["error_code"] = true;
+  filter["description"] = true;
   filter["parameters"]["retry_after"] = true;
   const DeserializationError jsonError = deserializeJson(
       response, http.getStream(), DeserializationOption::Filter(filter),
       DeserializationOption::NestingLimit(12));
-  if (jsonError) {
+  if (jsonError || !response["ok"].is<bool>()) {
     result.error = SendError::Json;
+    result.deliveryUncertain = sendingMessage && TelegramDelivery::uncertainSend(result.httpCode, false);
   } else {
     result.apiCode = response["error_code"] | 0;
     result.retryAfterSeconds = response["parameters"]["retry_after"] | 0U;
     result.success = result.httpCode == HTTP_CODE_OK && response["ok"].is<bool>() &&
                      response["ok"].as<bool>();
     result.error = result.success ? SendError::None : SendError::Api;
+    const char *description = response["description"] | "";
+    result.recipientUnavailable = result.apiCode == 403 ||
+        (result.apiCode == 400 && (strstr(description, "chat not found") != nullptr ||
+                                  strstr(description, "user not found") != nullptr));
   }
   http.end();
   return result;
@@ -399,6 +441,14 @@ TelegramResult telegramRequest(const char *method, JsonDocument &request, JsonDo
 
 TelegramResult sendTelegram(const TelegramJob &job) {
   String text = eventText(job.event, job.clock);
+  uint64_t utcMs = 0;
+  if (job.clock.toUtc(PowerTiming::Moment::relative(job.event.occurredAtMs), utcMs)) {
+    const time_t seconds = static_cast<time_t>(utcMs / 1000ULL);
+    tm local{};
+    char occurred[32];
+    if (localtime_r(&seconds, &local) != nullptr && strftime(occurred, sizeof(occurred), "%d.%m %H:%M:%S", &local))
+      text += String("\nЗафіксовано: ") + occurred + " (Київ).";
+  }
   if (job.queuedAtMs - job.event.occurredAtMs >= Config::TELEGRAM_DELAY_NOTICE_MS)
     text += "\nПовідомлення надійшло із затримкою.";
   if (job.droppedEvents > job.previouslyReportedDrops)
@@ -433,7 +483,7 @@ String commandReply(TelegramAccess::Role role, const char *text, const Diagnosti
              status.wifiConnected ? "є" : "немає", status.rssi,
              status.timeReady ? "є" : "очікується", status.historyAvailable ? "є" : "недоступна",
              status.bootId, status.pendingEvents, status.droppedEvents, status.lastHttpCode,
-             status.lastApiCode, recipientEnabled(1) ? "налаштований" : "ще не заданий",
+             status.lastApiCode, recipientEnabled(1) ? "активний" : recipientConfigured(1) ? "очікує /start" : "ще не заданий",
              status.ip, status.webReady ? "працює" : "запускається",
              status.mdnsReady ? "запущено" : "очікується", status.firmwareVersion);
     return String(reply);
@@ -482,18 +532,22 @@ uint32_t pollTelegramCommands(int64_t &offset, uint32_t &retryAfterSeconds, bool
     if (length >= sizeof(command)) continue;
     memcpy(command, text, length);
     command[length] = '\0';
+    if (role == TelegramAccess::Role::User && strcmp(command, "/start") == 0)
+      setUserSubscribed(true);
     JsonDocument replyRequest, replyResponse, replyFilter;
     replyRequest["chat_id"] = chat;
     replyRequest["text"] = commandReply(role, command, diagnosticSnapshot.read());
     const TelegramResult sent = telegramRequest("sendMessage", replyRequest, replyResponse, replyFilter);
     replied = true;
     retryAfterSeconds = sent.retryAfterSeconds;
-    if (!sent.success) {
+    if (!sent.success && !sent.deliveryUncertain) {
       // Поточне оновлення ще не підтверджене getUpdates: повторимо відповідь після збою.
       offset = id;
       Log.printf("[Telegram] Відповідь на команду: HTTP=%d; API=%d.\n", sent.httpCode, sent.apiCode);
       return sent.retryAfterSeconds > 5 ? sent.retryAfterSeconds : 5;
     }
+    if (sent.deliveryUncertain)
+      Log.println("[Telegram] Відповідь на команду могла бути доставлена; повторного sendMessage не буде.");
     break;  // Одна відповідь за опитування; події живлення мають пріоритет.
   }
   return 5;
@@ -503,7 +557,7 @@ void telegramTask(void *) {
   TelegramJob job;
   int64_t offset = 0;
   uint32_t lastPollMs = 0;
-  uint32_t pollDelayMs = 5000;
+  uint32_t pollDelayMs = TelegramDelivery::COMMAND_POLL_INTERVAL_MS;
   UptimeClock networkClock;
   uint64_t nextNetworkSendMs = 0;
   for (;;) {
@@ -514,6 +568,7 @@ void telegramTask(void *) {
     }
     if (xQueueReceive(telegramJobs, &job, pdMS_TO_TICKS(100)) == pdTRUE) {
       const TelegramResult result = sendTelegram(job);
+      if (job.recipient == 1 && result.recipientUnavailable) setUserSubscribed(false);
       const uint64_t waitMs = static_cast<uint64_t>(result.retryAfterSeconds) * 1000ULL;
       nextNetworkSendMs = networkClock.update(millis()) +
           (waitMs > Config::TELEGRAM_SEND_INTERVAL_MS ? waitMs : Config::TELEGRAM_SEND_INTERVAL_MS);
@@ -531,7 +586,9 @@ void telegramTask(void *) {
       const uint64_t waitMs = static_cast<uint64_t>(retryAfterSeconds) * 1000ULL;
       if (replied || waitMs != 0) nextNetworkSendMs = networkClock.update(millis()) +
           (waitMs > Config::TELEGRAM_SEND_INTERVAL_MS ? waitMs : Config::TELEGRAM_SEND_INTERVAL_MS);
-      pollDelayMs = delayMs > 3600000 ? 3600000 : static_cast<uint32_t>(delayMs);
+      pollDelayMs = delayMs > 3600000 ? 3600000 :
+          (delayMs < TelegramDelivery::COMMAND_POLL_INTERVAL_MS ? TelegramDelivery::COMMAND_POLL_INTERVAL_MS
+                                                              : static_cast<uint32_t>(delayMs));
       lastPollMs = millis();
     }
   }
@@ -635,7 +692,7 @@ void serviceWifi(uint64_t now) {
       }
       if (!sntpStarted) {
         // Отримання часу асинхронне; опитування ADC продовжується.
-        configTime(0, 0, Config::NTP_SERVER_1, Config::NTP_SERVER_2);
+        configTzTime(TimeConfig::POSIX_TZ, Config::NTP_SERVER_1, Config::NTP_SERVER_2);
         sntpStarted = true;
         Log.println("[Час] Запущено SNTP для перевірки TLS.");
       }
@@ -698,9 +755,11 @@ void serviceTelegram(uint64_t now) {
   TelegramResult result;
   if (xQueueReceive(telegramResults, &result, 0) == pdTRUE) {
     telegramInFlight = false;
-    lastTelegramHttp = result.httpCode;
-    lastTelegramApi = result.apiCode;
-    lastTelegramFailed = !result.success;
+    if (activeRecipient == 0) {
+      lastTelegramHttp = result.httpCode;
+      lastTelegramApi = result.apiCode;
+      lastTelegramFailed = !result.success;
+    }
     EventQueue &queue = recipientQueue(activeRecipient);
     DeliverySchedule &schedule = delivery[activeRecipient];
     if (result.recipient != activeRecipient || queue.size() == 0 || queue.front().id != result.eventId) {
@@ -708,18 +767,30 @@ void serviceTelegram(uint64_t now) {
       telegramConfigured = false;
       return;
     }
-    if (result.success) {
-      schedule.reportedDrops = result.reportedDrops;
-      lastSentEvent = result.eventId;
-      snprintf(lastTelegramStatus, sizeof(lastTelegramStatus), "Подію %" PRIu32 " доставлено", result.eventId);
-      Log.printf("[Telegram] Подію %" PRIu32 " доставлено адресату %u; HTTP=%d\n", result.eventId,
-                 static_cast<unsigned>(activeRecipient + 1), result.httpCode);
+    if (result.success || result.deliveryUncertain) {
+      if (result.success) {
+        schedule.reportedDrops = result.reportedDrops;
+        if (activeRecipient == 0) {
+          lastSentEvent = result.eventId;
+          snprintf(lastTelegramStatus, sizeof(lastTelegramStatus), "Подію %" PRIu32 " доставлено", result.eventId);
+        }
+        Log.printf("[Telegram] Подію %" PRIu32 " доставлено адресату %u; HTTP=%d\n", result.eventId,
+                   static_cast<unsigned>(activeRecipient + 1), result.httpCode);
+      } else {
+        if (activeRecipient == 0) {
+          ++unconfirmedEvents;
+          snprintf(lastTelegramStatus, sizeof(lastTelegramStatus), "Доставка події %" PRIu32 " не підтверджена; без повтору, щоб уникнути дубля", result.eventId);
+        }
+        Log.printf("[Telegram] Подія %" PRIu32 ", адресат %u: відповідь втрачена; доставка можлива, повтор вимкнено. HTTP=%d\n",
+                   result.eventId, static_cast<unsigned>(activeRecipient + 1), result.httpCode);
+      }
       queue.pop();
       schedule.retryDelayMs = Config::TELEGRAM_RETRY_MIN_MS;
       schedule.nextAttemptMs = now + Config::TELEGRAM_SEND_INTERVAL_MS;
       nextTelegramAttemptMs = now + Config::TELEGRAM_SEND_INTERVAL_MS;
     } else {
-      snprintf(lastTelegramStatus, sizeof(lastTelegramStatus), "%s", sendErrorName(result.error));
+      if (activeRecipient == 0)
+        snprintf(lastTelegramStatus, sizeof(lastTelegramStatus), "%s", sendErrorName(result.error));
       // retry_after не обмежуємо звичайною стелею повторів: поважаємо ліміт Telegram.
       const uint64_t serverWaitMs = static_cast<uint64_t>(result.retryAfterSeconds) * 1000ULL;
       const uint64_t waitMs = serverWaitMs > schedule.retryDelayMs ? serverWaitMs : schedule.retryDelayMs;
@@ -737,6 +808,7 @@ void serviceTelegram(uint64_t now) {
       }
     }
   }
+  if (!userIsSubscribed() && !telegramInFlight) userEvents.clear();
   if (telegramInFlight || pendingEvents() == 0 || !wifiConnected || !timeReady ||
       now < nextTelegramAttemptMs || diagnosticWeb.otaBusy()) return;
 
@@ -807,6 +879,8 @@ void updateDiagnosticSnapshot(uint64_t now) {
   status.telegramConfigured = telegramConfigured;
   status.telegramInFlight = telegramInFlight;
   status.lastSentEvent = lastSentEvent;
+  status.unconfirmedEvents = unconfirmedEvents;
+  status.userSubscribed = userIsSubscribed();
   status.lastHttpCode = lastTelegramHttp;
   status.lastApiCode = lastTelegramApi;
   status.nextAttemptInMs = nextTelegramAttemptMs > now ? nextTelegramAttemptMs - now : 0;
@@ -865,6 +939,8 @@ void setup() {
   Serial.begin(115200);
   sessionId = esp_random();
   Log.setTime(millis());
+  userSubscription.begin(TelegramAccess::privateId(AccessConfig::USER_CHAT_ID));
+  userSubscribed = userSubscription.active();
   backupWifiSettings.begin(Config::WIFI_BACKUP_SSID, Config::WIFI_BACKUP_PASSWORD);
   const auto backup = backupWifiSettings.read();
   activeBackupWifi = backup.record;
@@ -900,7 +976,7 @@ void setup() {
 
   wifiConfigured = strlen(Config::WIFI_SSID) != 0 || activeBackupWifi.enabled;
   telegramConfigured = strlen(Config::TELEGRAM_BOT_TOKEN) != 0 &&
-                       (recipientEnabled(0) || recipientEnabled(1));
+                       (recipientConfigured(0) || recipientConfigured(1));
   if (telegramConfigured) {
     telegramJobs = xQueueCreate(1, sizeof(TelegramJob));
     telegramResults = xQueueCreate(1, sizeof(TelegramResult));

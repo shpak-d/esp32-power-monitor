@@ -14,13 +14,16 @@ PowerMonitor/
 ├── restart_history.h — контрольний запис стану в NVS
 ├── power_timeline.h  — розрахунок тривалостей і часових меж
 ├── history_config.h  — політика запису NVS; періодичні записи вимкнені
-├── notification_text.h — короткі повідомлення та середина оцінки часу
+├── notification_text.h — короткі повідомлення та підтверджені межі часу
 ├── ota_update.h      — приймання й перевірка оновлення
 ├── config.ota.h.example — шаблон окремого пароля OTA
 ├── config.ota.h      — локальний пароль OTA, виключений з Git
 ├── config.access.h.example — шаблон ролей Telegram
 ├── config.access.h   — локальні ID власника й користувача, поза Git
 ├── telegram_access.h — перевірка ролей Telegram
+├── telegram_subscription.h — активація другого користувача через /start
+├── telegram_delivery.h — політика повторів без сліпого дублювання
+├── time_config.h     — київський час у повідомленнях
 ├── wifi_failover.h   — автомат резервного Wi-Fi
 ├── backup_wifi_settings.h — запис резервної мережі у NVS
 ├── backup_wifi_runtime.h — обмін налаштуваннями між завданнями

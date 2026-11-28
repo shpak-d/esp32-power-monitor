@@ -362,3 +362,13 @@ test('Недоступне ім’я .local має підказку з IP та �
   assert.match(app.elements.get('accessHint').textContent, /example-version/);
   assert.match(app.elements.get('wifi').textContent, /резервна мережа/);
 });
+
+test('Непідтверджена доставка відображається окремо від успішної', async () => {
+  const app = await dashboard();
+  app.setStatus({unconfirmed_events: 1, last_sent_event: 0, http: -11,
+    telegram: 'Доставка події 1 не підтверджена; без повтору, щоб уникнути дубля'});
+  app.setLogs({first: 1, last: 1, entries: []});
+  await app.refresh();
+  assert.match(app.elements.get('telegram').textContent, /не підтверджена/);
+  assert.match(app.elements.get('telegramDetail').textContent, /доставок без підтвердження 1/);
+});

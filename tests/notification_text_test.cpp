@@ -36,9 +36,9 @@ int main() {
   assert(strcmp(text, "менше 1 с") == 0); ++checks;
 
   NotificationText::message(EventType::StartupPresent, range, true, text, sizeof(text));
-  assert(strcmp(text, "🟢 Електропостачання увімкнено.") == 0); ++checks;
+  assert(strcmp(text, "🟢 Електропостачання є.\nМонітор запущено.") == 0); ++checks;
   NotificationText::message(EventType::PowerLost, range, true, text, sizeof(text));
-  assert(strcmp(text, "🔴 Електропостачання вимкнено.\nПеред цим живлення було: приблизно 2 год 15 хв.") == 0); ++checks;
+  assert(strcmp(text, "🔴 Електропостачання вимкнено.\nПеред цим живлення було: не менше 2 год 12 хв.\nESP перезапускалася; повна тривалість невідома.") == 0); ++checks;
   NotificationText::message(EventType::PowerRestored, Estimate(Precision::Minimum, 119999), true, text, sizeof(text));
   assert(strcmp(text, "🟢 Електропостачання відновлено.\nТривалість відключення: не менше 1 хв.") == 0); ++checks;
   NotificationText::message(EventType::PowerRestored, Estimate(), false, text, sizeof(text));
@@ -47,6 +47,19 @@ int main() {
   NotificationText::estimate(Estimate(Precision::Range, 10000, 50000), text, sizeof(text));
   assert(strcmp(text, "приблизно 30 с") == 0); ++checks;
   assert(HistoryConfig::CHECKPOINT_INTERVAL_MS == 0); ++checks;
+  // Регресія з реального тесту: спостережено 20 с, після скидання можливий
+  // діапазон до 2 хв 17 с. Середина не повинна видаватися за виміряну хвилину.
+  NotificationText::message(EventType::PowerRestored, Estimate(Precision::Range, 20600, 137000),
+                            true, text, sizeof(text), true);
+  assert(strstr(text, "не менше 20 с") != nullptr); ++checks;
+  assert(strstr(text, "приблизно 1 хв") == nullptr); ++checks;
+  assert(strstr(text, "ESP перезапускалася") != nullptr); ++checks;
+  NotificationText::message(EventType::PowerRestored, Estimate(Precision::Exact, 20600, 20600),
+                            true, text, sizeof(text));
+  assert(strstr(text, "приблизно 20 с") != nullptr && strstr(text, "перезапускалася") == nullptr); ++checks;
+  NotificationText::message(EventType::PowerRestored, Estimate(Precision::Range, 0, 137000),
+                            true, text, sizeof(text));
+  assert(strstr(text, "Тривалість відключення невідома") != nullptr); ++checks;
   printf("Notification text: %u checks passed.\n", checks);
   return 0;
 }

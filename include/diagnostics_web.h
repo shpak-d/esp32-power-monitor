@@ -203,6 +203,8 @@ class DiagnosticWeb {
     doc["http"] = status.lastHttpCode;
     doc["api"] = status.lastApiCode;
     doc["last_sent_event"] = status.lastSentEvent;
+    doc["unconfirmed_events"] = status.unconfirmedEvents;
+    doc["user_subscribed"] = status.userSubscribed;
     doc["next_attempt_ms"] = status.nextAttemptInMs;
     doc["queued"] = status.pendingEvents;
     doc["dropped"] = status.droppedEvents;
