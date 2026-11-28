@@ -22,13 +22,15 @@ PowerMonitor/
 ├── config.access.h   — локальні ID власника й користувача, поза Git
 ├── telegram_access.h — перевірка ролей Telegram
 ├── wifi_failover.h   — автомат резервного Wi-Fi
+├── backup_wifi_settings.h — запис резервної мережі у NVS
+├── backup_wifi_runtime.h — обмін налаштуваннями між завданнями
 ├── config.h.example  — шаблон налаштувань без секретів
 └── config.h          — локальні налаштування, виключені з Git
 ```
 
 Якщо при підготовці цієї папки в основному проєкті вже існував `include/config.h`, його налаштування скопійовані до локального `PowerMonitor/config.h`. Інакше локальний файл створюється з порожнього шаблона. Для Arduino IDE редагуйте **`PowerMonitor/config.h`**: задайте `WIFI_SSID`, `WIFI_PASSWORD`, `TELEGRAM_BOT_TOKEN` та `TELEGRAM_CHAT_ID`.
 
-За потреби заповніть `WIFI_BACKUP_SSID` і `WIFI_BACKUP_PASSWORD`; порожній SSID вимикає резервну мережу. Для ролей створіть `config.access.h` із `config.access.h.example`: власник у `ADMIN_USER_ID`, другий користувач у `USER_CHAT_ID`. Поведінка команд і перемикання мереж описана в основному README.
+Резервну мережу можна задати в блоці **«Резервний Wi-Fi»** на вебсторінці під паролем OTA, без перепрошивання. Налаштування переживають перезапуск і OTA та мають пріоритет над початковими `WIFI_BACKUP_SSID` / `WIFI_BACKUP_PASSWORD`. За відсутності збережених вебналаштувань використовуються ці поля з `config.h`, а порожній SSID вимикає резерв. Для ролей створіть `config.access.h` із `config.access.h.example`: власник у `ADMIN_USER_ID`, другий користувач у `USER_CHAT_ID`. Поведінка команд і перемикання мереж описана в основному README.
 
 У копії проєкту з Git приватного `config.h` немає: скопіюйте `config.h.example` поруч під назвою `config.h` і заповніть його. Без приватного файла скетч використовує порожній шаблон і дозволяє перевіряти ADC через Serial без мережі.
 

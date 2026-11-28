@@ -13,6 +13,7 @@
 #include <inttypes.h>
 #include <string.h>
 #include "diagnostics.h"
+#include "backup_wifi_runtime.h"
 #include "diagnostics_web.h"
 #include "restart_history.h"
 #include "history_config.h"
@@ -51,7 +52,8 @@ namespace {
 
 DiagnosticLog Log;
 DiagnosticSnapshot diagnosticSnapshot;
-DiagnosticWeb diagnosticWeb(Log, diagnosticSnapshot);
+BackupWifiSettings backupWifiSettings;
+DiagnosticWeb diagnosticWeb(Log, diagnosticSnapshot, backupWifiSettings);
 RestartHistory restartHistory;
 
 // Кореневий сертифікат Go Daddy G2, чинний до 31.12.2037.
@@ -260,7 +262,9 @@ uint64_t nextTelegramAttemptMs = 0;
 uint64_t lastWifiAttemptMs = 0;
 uint8_t wifiNetwork = 0;
 bool wifiAttemptWasConnected = false;
-WifiFailover wifiFailover(strlen(Config::WIFI_SSID) != 0, strlen(Config::WIFI_BACKUP_SSID) != 0);
+WifiFailover wifiFailover(strlen(Config::WIFI_SSID) != 0, false);
+BackupWifi::Record activeBackupWifi;
+uint32_t backupWifiRevision = 0;
 uint64_t lastDiagnosticMs = 0;
 uint32_t lastAdcSampleMs = 0;
 uint32_t lastAdcMv = 0;
@@ -420,15 +424,18 @@ String commandReply(TelegramAccess::Role role, const char *text, const Diagnosti
     return String(icon) + " " + status.power + ".\nПоточний період: " + status.currentPeriod;
   }
   if (command == Command::Diagnostics) {
-    char reply[512];
+    char reply[768];
     snprintf(reply, sizeof(reply), "Адміністратор закріплений у конфігурації.\n"
              "Wi-Fi: %s; RSSI: %" PRId32 " дБм.\nNTP: %s; NVS: %s.\n"
              "Запуск: %" PRIu32 "; черга: %" PRIu32 "; пропущено: %" PRIu32 ".\n"
-             "HTTP: %" PRId32 "; API: %" PRId32 ".\nДодатковий користувач: %s.",
+             "HTTP: %" PRId32 "; API: %" PRId32 ".\nДодатковий користувач: %s.\n"
+             "Веб: http://%s/ (%s).\nmDNS: %s.\nПрошивка: %s.",
              status.wifiConnected ? "є" : "немає", status.rssi,
              status.timeReady ? "є" : "очікується", status.historyAvailable ? "є" : "недоступна",
              status.bootId, status.pendingEvents, status.droppedEvents, status.lastHttpCode,
-             status.lastApiCode, recipientEnabled(1) ? "налаштований" : "ще не заданий");
+             status.lastApiCode, recipientEnabled(1) ? "налаштований" : "ще не заданий",
+             status.ip, status.webReady ? "працює" : "запускається",
+             status.mdnsReady ? "запущено" : "очікується", status.firmwareVersion);
     return String(reply);
   }
   String help = "Команди:\n/status — стан електропостачання\n/whoami — ваша роль\n/help — довідка";
@@ -597,13 +604,20 @@ void beginWifiAttempt(uint8_t network, uint64_t now) {
   lastWifiAttemptMs = now;
   wifiAttemptWasConnected = false;
   WiFi.disconnect(false, false);
-  WiFi.begin(network == 0 ? Config::WIFI_SSID : Config::WIFI_BACKUP_SSID,
-             network == 0 ? Config::WIFI_PASSWORD : Config::WIFI_BACKUP_PASSWORD);
+  WiFi.begin(network == 0 ? Config::WIFI_SSID : activeBackupWifi.ssid,
+             network == 0 ? Config::WIFI_PASSWORD : activeBackupWifi.password);
   Log.printf("[Wi-Fi] Спроба: %s мережа.\n", network == 0 ? "основна" : "резервна");
 }
 
 void serviceWifi(uint64_t now) {
-  if (!wifiConfigured) return;
+  const auto backup = backupWifiSettings.read();
+  if (backup.revision != backupWifiRevision) {
+    activeBackupWifi = backup.record;
+    backupWifiRevision = backup.revision;
+    wifiConfigured = strlen(Config::WIFI_SSID) != 0 || activeBackupWifi.enabled;
+    wifiFailover = WifiFailover(strlen(Config::WIFI_SSID) != 0, activeBackupWifi.enabled);
+    Log.println("[Wi-Fi] Резервні налаштування оновлено; застосуються при наступному підключенні.");
+  }
   const bool connected = WiFi.status() == WL_CONNECTED;
   const uint32_t currentIp = connected ? static_cast<uint32_t>(WiFi.localIP()) : 0;
   if (connected != wifiConnected || (connected && currentIp != lastWifiIp)) {
@@ -632,7 +646,7 @@ void serviceWifi(uint64_t now) {
       Log.printf("[Wi-Fi] Зв'язок втрачено; статус=%d. Події залишаються в черзі.\n", WiFi.status());
     }
   }
-  if (!connected && !diagnosticWeb.otaBusy() &&
+  if (wifiConfigured && !connected && !diagnosticWeb.otaBusy() &&
       (wifiAttemptWasConnected || now - lastWifiAttemptMs >= Config::WIFI_RETRY_INTERVAL_MS)) {
     beginWifiAttempt(wifiFailover.retry(wifiNetwork, wifiAttemptWasConnected), now);
   }
@@ -782,6 +796,12 @@ void updateDiagnosticSnapshot(uint64_t now) {
   status.droppedEvents = events.dropped() + userEvents.dropped();
   status.freeHeap = ESP.getFreeHeap();
   status.wifiConnected = wifiConnected;
+  status.webReady = diagnosticWeb.ready();
+  status.mdnsReady = diagnosticWeb.mdnsReady();
+  status.wifiNetwork = wifiNetwork;
+  const auto backup = backupWifiSettings.read();
+  status.backupWifiConfigured = backup.record.enabled;
+  status.backupWifiStored = backup.stored;
   status.rssi = wifiConnected ? WiFi.RSSI() : 0;
   status.timeReady = timeReady;
   status.telegramConfigured = telegramConfigured;
@@ -845,6 +865,11 @@ void setup() {
   Serial.begin(115200);
   sessionId = esp_random();
   Log.setTime(millis());
+  backupWifiSettings.begin(Config::WIFI_BACKUP_SSID, Config::WIFI_BACKUP_PASSWORD);
+  const auto backup = backupWifiSettings.read();
+  activeBackupWifi = backup.record;
+  backupWifiRevision = backup.revision;
+  wifiFailover = WifiFailover(strlen(Config::WIFI_SSID) != 0, activeBackupWifi.enabled);
   restartHistory.begin();
   if (restartHistory.previousValid()) {
     powerTimeline.restore(restartHistory.previous().state, restartHistory.previous().timing);
@@ -873,8 +898,8 @@ void setup() {
   lastAdcSampleMs = now32 - Config::ADC_SAMPLE_INTERVAL_MS;
   samplePower(now32, uptime.update(now32));
 
-  wifiConfigured = strlen(Config::WIFI_SSID) != 0 || strlen(Config::WIFI_BACKUP_SSID) != 0;
-  telegramConfigured = wifiConfigured && strlen(Config::TELEGRAM_BOT_TOKEN) != 0 &&
+  wifiConfigured = strlen(Config::WIFI_SSID) != 0 || activeBackupWifi.enabled;
+  telegramConfigured = strlen(Config::TELEGRAM_BOT_TOKEN) != 0 &&
                        (recipientEnabled(0) || recipientEnabled(1));
   if (telegramConfigured) {
     telegramJobs = xQueueCreate(1, sizeof(TelegramJob));

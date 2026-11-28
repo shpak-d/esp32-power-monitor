@@ -111,6 +111,12 @@ struct DiagnosticStatus {
   int32_t lastApiCode = 0;
   uint64_t nextAttemptInMs = 0;
   bool wifiConnected = false;
+  bool webReady = false;
+  bool mdnsReady = false;
+  bool backupWifiConfigured = false;
+  bool backupWifiStored = false;
+  uint8_t wifiNetwork = 0;
+  char firmwareVersion[24] = "2026.11.29.1";
   bool timeReady = false;
   bool telegramConfigured = false;
   bool telegramInFlight = false;

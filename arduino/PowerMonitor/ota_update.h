@@ -30,6 +30,8 @@ class OtaUpdate {
            strlen(OtaConfig::PASSWORD) <= 96;
   }
 
+  bool authenticated(httpd_req_t *request) { return enabled() && authenticate(request); }
+
   bool busy() {
     portENTER_CRITICAL(&mux_);
     const bool result = updating_ || restartPending_;

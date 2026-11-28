@@ -11,6 +11,7 @@ const script = page.match(/<script>([\s\S]*?)<\/script>/)[1];
 async function dashboard(options = {}) {
   const elements = new Map();
   const requests = [];
+  const requestDetails = [];
   const downloads = [];
   const uploads = [];
   const objectUrls = new Map();
@@ -71,10 +72,19 @@ async function dashboard(options = {}) {
     window: {getSelection() { return {removeAllRanges() {}, addRange() {}}; }},
     async fetch(url, init) {
       requests.push(url);
+      requestDetails.push({url, init});
       if (hang) return new Promise((resolve, reject) => init.signal.addEventListener('abort', () => {
         const error = new Error('Час вичерпано'); error.name = 'AbortError'; reject(error);
       }, {once: true}));
       if (fail === true || (fail === 'logs' && url.startsWith('/api/logs'))) throw new Error('Мережа недоступна');
+      if (url === '/api/wifi') {
+        const result = init.method === 'GET'
+          ? {ok: true, enabled: true, ssid: 'Example reserve', password_set: true, storage_available: true}
+          : {ok: true, message: 'Резервну мережу збережено.'};
+        const data = options.wifiResponse || result;
+        return {ok: !options.wifiHttp || options.wifiHttp === 200, status: options.wifiHttp || 200,
+          async json() { return structuredClone(data); }};
+      }
       const data = url.startsWith('/api/status') ? status : logs;
       return {ok: true, async json() { return structuredClone(data); }};
     },
@@ -82,7 +92,7 @@ async function dashboard(options = {}) {
   vm.runInContext(script, context);
   await new Promise(resolve => setImmediate(resolve));
   return {
-    elements, requests, downloads, uploads,
+    elements, requests, requestDetails, downloads, uploads,
     setStatus(value) { status = {...status, ...value}; },
     setLogs(value) { logs = value; },
     setFail(value) { fail = value; },
@@ -268,4 +278,87 @@ test('Увімкнений вручну інтервал NVS відобража�
   app.setLogs({first: 1, last: 1, entries: []});
   await app.refresh();
   assert.match(app.elements.get('historyWrite').textContent, /кожні 60 хв/);
+});
+
+test('Налаштування резервної мережі читаються тільки за дією адміністратора', async () => {
+  const app = await dashboard();
+  assert.ok(!app.requests.includes('/api/wifi'));
+  app.elements.get('wifiAdminUser').value = 'admin';
+  app.elements.get('wifiAdminPassword').value = 'example-admin-password';
+  await app.elements.get('wifiRead').listeners.click();
+  const request = app.requestDetails.at(-1);
+  assert.equal(request.url, '/api/wifi');
+  assert.equal(request.init.method, 'GET');
+  assert.equal(request.init.headers.Authorization,
+    'Basic ' + Buffer.from('admin:example-admin-password').toString('base64'));
+  assert.equal(app.elements.get('wifiSsid').value, 'Example reserve');
+  assert.equal(app.elements.get('wifiPassword').value, '');
+  assert.match(app.elements.get('wifiMessage').textContent, /пароль не показується/);
+});
+
+test('Збереження передає нові реквізити й очищує введені паролі', async () => {
+  const app = await dashboard();
+  app.elements.get('wifiAdminUser').value = 'admin';
+  app.elements.get('wifiAdminPassword').value = 'example-admin-password';
+  app.elements.get('wifiSsid').value = 'Second network';
+  app.elements.get('wifiPassword').value = 'example-network-password';
+  await app.elements.get('wifiForm').listeners.submit({preventDefault() {}});
+  const request = app.requestDetails.at(-1);
+  assert.equal(request.init.method, 'POST');
+  assert.deepEqual(JSON.parse(request.init.body),
+    {enabled: true, ssid: 'Second network', password: 'example-network-password'});
+  assert.equal(app.elements.get('wifiAdminPassword').value, '');
+  assert.equal(app.elements.get('wifiPassword').value, '');
+  assert.match(app.elements.get('wifiMessage').textContent, /збережено/);
+  assert.ok(!app.elements.get('log').textContent.includes('example-network-password'));
+});
+
+test('Порожнє поле пароля зберігає поточний, а відкрита мережа передає явне очищення', async () => {
+  const app = await dashboard();
+  const submit = async open => {
+    app.elements.get('wifiAdminUser').value = 'admin';
+    app.elements.get('wifiAdminPassword').value = 'example-admin-password';
+    app.elements.get('wifiSsid').value = 'Example reserve';
+    app.elements.get('wifiPassword').value = '';
+    app.elements.get('wifiOpen').checked = open;
+    await app.elements.get('wifiForm').listeners.submit({preventDefault() {}});
+    return JSON.parse(app.requestDetails.at(-1).init.body);
+  };
+  assert.deepEqual(await submit(false), {enabled: true, ssid: 'Example reserve'});
+  assert.deepEqual(await submit(true), {enabled: true, ssid: 'Example reserve', password: ''});
+});
+
+test('Невірний пароль адміністратора не показує успішного збереження', async () => {
+  const app = await dashboard({wifiHttp: 403,
+    wifiResponse: {ok: false, message: 'Неправильний логін або пароль адміністратора.'}});
+  app.elements.get('wifiAdminUser').value = 'admin';
+  app.elements.get('wifiAdminPassword').value = 'wrong-example-password';
+  app.elements.get('wifiSsid').value = 'Example reserve';
+  app.elements.get('wifiPassword').value = 'example-network-password';
+  await app.elements.get('wifiForm').listeners.submit({preventDefault() {}});
+  assert.match(app.elements.get('wifiMessage').textContent, /Неправильний логін/);
+  assert.equal(app.elements.get('wifiAdminPassword').value, '');
+});
+
+test('Вимкнення резерву та межа SSID не потребують перепрошивання', async () => {
+  const app = await dashboard();
+  app.elements.get('wifiAdminUser').value = 'admin';
+  app.elements.get('wifiAdminPassword').value = 'example-admin-password';
+  app.elements.get('wifiSsid').value = 'а'.repeat(17);
+  const count = app.requests.length;
+  await app.elements.get('wifiForm').listeners.submit({preventDefault() {}});
+  assert.equal(app.requests.length, count);
+  assert.match(app.elements.get('wifiMessage').textContent, /32 байтів/);
+  await app.elements.get('wifiDisable').listeners.click();
+  assert.deepEqual(JSON.parse(app.requestDetails.at(-1).init.body), {enabled: false});
+});
+
+test('Недоступне ім’я .local має підказку з IP та версією прошивки', async () => {
+  const app = await dashboard();
+  app.setStatus({firmware: 'example-version', mdns_ready: false, wifi_network: 'backup'});
+  app.setLogs({first: 1, last: 1, entries: []});
+  await app.refresh();
+  assert.match(app.elements.get('accessHint').textContent, /http:\/\/192\.168\.1\.100\//);
+  assert.match(app.elements.get('accessHint').textContent, /example-version/);
+  assert.match(app.elements.get('wifi').textContent, /резервна мережа/);
 });

@@ -8,7 +8,8 @@
 namespace Config {
 constexpr char WIFI_SSID[] = "";
 constexpr char WIFI_PASSWORD[] = "";
-// Резервна мережа 2,4 ГГц. Порожній SSID вимикає резервування.
+// Початкова резервна мережа 2,4 ГГц. Збережені вебналаштування мають пріоритет.
+// За відсутності вебналаштувань порожній SSID вимикає резервування.
 constexpr char WIFI_BACKUP_SSID[] = "";
 constexpr char WIFI_BACKUP_PASSWORD[] = "";
 constexpr char TELEGRAM_BOT_TOKEN[] = "";

@@ -10,11 +10,13 @@
 #include "diagnostics.h"
 #include "diagnostics_page.h"
 #include "ota_update.h"
+#include "backup_wifi_runtime.h"
 
 // HTTP працює у власному завданні ESP-IDF. Повільний телефон не затримує ADC.
 class DiagnosticWeb {
  public:
-  DiagnosticWeb(DiagnosticLog &log, DiagnosticSnapshot &snapshot) : log_(log), snapshot_(snapshot), ota_(log) {}
+  DiagnosticWeb(DiagnosticLog &log, DiagnosticSnapshot &snapshot, BackupWifiSettings &wifiSettings)
+      : log_(log), snapshot_(snapshot), wifiSettings_(wifiSettings), ota_(log) {}
 
   bool otaEnabled() const { return ota_.enabled(); }
   bool otaBusy() { return ota_.busy(); }
@@ -48,11 +50,35 @@ class DiagnosticWeb {
     return result;
   }
 
+  bool mdnsReady() {
+    portENTER_CRITICAL(&stateMux_);
+    const bool result = mdnsReady_;
+    portEXIT_CRITICAL(&stateMux_);
+    return result;
+  }
+
  private:
   void setReady(bool value) {
     portENTER_CRITICAL(&stateMux_);
     ready_ = value;
     portEXIT_CRITICAL(&stateMux_);
+  }
+
+  bool startMdns() {
+    MDNS.end();
+    const bool started = MDNS.begin("esp-light");
+    if (started) {
+      MDNS.addService("http", "tcp", 80);
+      MDNS.addServiceTxt("http", "tcp", "path", "/");
+      log_.println("[Журнал] mDNS запущено: http://esp-light.local/. Адреса за IP також доступна.");
+    } else {
+      log_.printf("[Журнал] mDNS не запущено; повтор через 5 с. Відкривайте http://%s/; вільна RAM=%u.\n",
+                   WiFi.localIP().toString().c_str(), ESP.getFreeHeap());
+    }
+    portENTER_CRITICAL(&stateMux_);
+    mdnsReady_ = started;
+    portEXIT_CRITICAL(&stateMux_);
+    return started;
   }
 
   static void controlTask(void *context) {
@@ -62,14 +88,23 @@ class DiagnosticWeb {
   void controlLoop() {
     bool connected = false;
     bool retry = false;
+    bool retryMdns = false;
     for (;;) {
       const BaseType_t received = xQueueReceive(connectionChanges_, &connected,
-                                                retry ? pdMS_TO_TICKS(5000) : portMAX_DELAY);
-      if (received != pdTRUE && !retry) continue;
+                                                (retry || retryMdns) ? pdMS_TO_TICKS(5000) : portMAX_DELAY);
+      if (received != pdTRUE && !retry) {
+        // Повтор mDNS не зупиняє справний HTTP-сервер.
+        if (retryMdns && connected && WiFi.status() == WL_CONNECTED) retryMdns = !startMdns();
+        continue;
+      }
       retry = false;
+      retryMdns = false;
       // Закриваємо з'єднання старої мережі поза основним циклом вимірювання.
       // Навіть якщо проміжна подія втрати Wi-Fi вже замінена новою, сервер перезапускається.
       setReady(false);
+      portENTER_CRITICAL(&stateMux_);
+      mdnsReady_ = false;
+      portEXIT_CRITICAL(&stateMux_);
       MDNS.end();
       if (server_ != nullptr) {
         httpd_stop(server_);
@@ -86,12 +121,7 @@ class DiagnosticWeb {
       }
       setReady(true);
       log_.printf("[Журнал] Сервер готовий: http://%s/\n", WiFi.localIP().toString().c_str());
-      if (MDNS.begin("esp-light")) {
-        MDNS.addService("http", "tcp", 80);
-        log_.println("[Журнал] Додаткова адреса: http://esp-light.local/");
-      } else {
-        log_.println("[Журнал] mDNS недоступний; використайте числову IP-адресу.");
-      }
+      retryMdns = !startMdns();
     }
   }
 
@@ -104,13 +134,18 @@ class DiagnosticWeb {
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 2;
     config.send_wait_timeout = 2;
-    if (httpd_start(&server_, &config) != ESP_OK) return false;
-    const char *paths[] = {"/", "/api/status", "/api/logs", "/logs.txt", "/api/update", "/history.json"};
-    esp_err_t (*handlers[])(httpd_req_t *) = {pageHandler, statusHandler, logsHandler, downloadHandler, updateHandler, historyHandler};
-    for (size_t i = 0; i < 6; ++i) {
+    config.max_uri_handlers = 8;
+    const esp_err_t started = httpd_start(&server_, &config);
+    if (started != ESP_OK) {
+      log_.printf("[Журнал] HTTP: %s; вільна RAM=%u.\n", esp_err_to_name(started), ESP.getFreeHeap());
+      return false;
+    }
+    const char *paths[] = {"/", "/api/status", "/api/logs", "/logs.txt", "/api/update", "/history.json", "/api/wifi", "/api/wifi"};
+    esp_err_t (*handlers[])(httpd_req_t *) = {pageHandler, statusHandler, logsHandler, downloadHandler, updateHandler, historyHandler, wifiReadHandler, wifiSaveHandler};
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
       httpd_uri_t uri{};
       uri.uri = paths[i];
-      uri.method = i == 4 ? HTTP_POST : HTTP_GET;
+      uri.method = (i == 4 || i == 7) ? HTTP_POST : HTTP_GET;
       uri.handler = handlers[i];
       uri.user_ctx = this;
       if (httpd_register_uri_handler(server_, &uri) != ESP_OK) {
@@ -155,6 +190,12 @@ class DiagnosticWeb {
     doc["wifi"] = status.wifiConnected;
     doc["rssi"] = status.rssi;
     doc["ip"] = status.ip;
+    doc["firmware"] = status.firmwareVersion;
+    doc["web_ready"] = status.webReady;
+    doc["mdns_ready"] = status.mdnsReady;
+    doc["wifi_network"] = status.wifiNetwork == 0 ? "primary" : "backup";
+    doc["backup_wifi_configured"] = status.backupWifiConfigured;
+    doc["backup_wifi_stored"] = status.backupWifiStored;
     doc["time_ready"] = status.timeReady;
     doc["telegram"] = status.telegramStatus;
     doc["telegram_configured"] = status.telegramConfigured;
@@ -191,6 +232,92 @@ class DiagnosticWeb {
 
   static esp_err_t updateHandler(httpd_req_t *request) {
     return self(request).ota_.handle(request);
+  }
+
+  static esp_err_t wifiReply(httpd_req_t *request, const char *status, bool ok, const char *message) {
+    JsonDocument doc;
+    doc["ok"] = ok;
+    doc["message"] = message;
+    String body;
+    serializeJson(doc, body);
+    headers(request, "application/json; charset=utf-8");
+    httpd_resp_set_status(request, status);
+    return httpd_resp_send(request, body.c_str(), body.length());
+  }
+
+  static bool wifiAuthorized(httpd_req_t *request) {
+    auto &web = self(request);
+    if (!web.otaEnabled()) {
+      wifiReply(request, "503 Service Unavailable", false, "Налаштування вимкнені: задайте пароль адміністратора в config.ota.h.");
+      return false;
+    }
+    if (!web.ota_.authenticated(request)) {
+      wifiReply(request, "403 Forbidden", false, "Неправильний логін або пароль адміністратора.");
+      return false;
+    }
+    return true;
+  }
+
+  static esp_err_t wifiReadHandler(httpd_req_t *request) {
+    if (!wifiAuthorized(request)) return ESP_OK;
+    const auto settings = self(request).wifiSettings_.read();
+    JsonDocument doc;
+    doc["ok"] = true;
+    doc["enabled"] = settings.record.enabled != 0;
+    doc["ssid"] = settings.record.ssid;
+    doc["password_set"] = settings.record.password[0] != '\0';
+    doc["source"] = settings.stored ? "saved" : "firmware";
+    doc["storage_available"] = settings.available;
+    String body;
+    serializeJson(doc, body);
+    headers(request, "application/json; charset=utf-8");
+    return httpd_resp_send(request, body.c_str(), body.length());
+  }
+
+  static esp_err_t wifiSaveHandler(httpd_req_t *request) {
+    if (!wifiAuthorized(request)) return ESP_OK;
+    auto &web = self(request);
+    if (web.otaBusy()) return wifiReply(request, "409 Conflict", false, "Дочекайтеся завершення оновлення прошивки.");
+    if (request->content_len == 0 || request->content_len > 512)
+      return wifiReply(request, "400 Bad Request", false, "Некоректний розмір налаштувань.");
+    char body[513];
+    size_t received = 0;
+    while (received < request->content_len) {
+      const int bytes = httpd_req_recv(request, body + received, request->content_len - received);
+      if (bytes <= 0) return wifiReply(request, "400 Bad Request", false, "Налаштування не отримані повністю.");
+      received += static_cast<size_t>(bytes);
+    }
+    body[received] = '\0';
+    JsonDocument doc;
+    if (deserializeJson(doc, body, received, DeserializationOption::NestingLimit(3)) || !doc["enabled"].is<bool>())
+      return wifiReply(request, "400 Bad Request", false, "Некоректні дані налаштувань.");
+    const bool enabled = doc["enabled"].as<bool>();
+    const bool keepPassword = doc["password"].isNull();
+    if (enabled && (!doc["ssid"].is<const char *>() ||
+        doc["ssid"].as<JsonString>().size() != strlen(doc["ssid"].as<const char *>()) ||
+        (!keepPassword && (!doc["password"].is<const char *>() ||
+         doc["password"].as<JsonString>().size() != strlen(doc["password"].as<const char *>())))))
+      return wifiReply(request, "400 Bad Request", false, "SSID і пароль мають бути текстовими рядками.");
+    const auto current = web.wifiSettings_.read();
+    BackupWifi::Record next;
+    const auto error = BackupWifi::prepare(current.record, enabled, doc["ssid"] | "",
+                                            doc["password"] | "", keepPassword, next);
+    if (error == BackupWifi::Error::Ssid)
+      return wifiReply(request, "400 Bad Request", false, "Назва мережі має містити від 1 до 32 байтів без керівних символів.");
+    if (error == BackupWifi::Error::Password)
+      return wifiReply(request, "400 Bad Request", false, "Пароль має містити 8–63 байти або 64 шістнадцяткові символи. Для відкритої мережі виберіть відповідну позначку.");
+    if (error == BackupWifi::Error::NewNetworkPassword)
+      return wifiReply(request, "400 Bad Request", false, "Для нової мережі введіть пароль або позначте «Мережа без пароля».");
+    const auto saved = web.wifiSettings_.save(next);
+    if (saved == BackupWifi::SaveResult::Unavailable || saved == BackupWifi::SaveResult::Failed)
+      return wifiReply(request, "503 Service Unavailable", false, "Не вдалося зберегти у NVS. Попередні налаштування залишилися чинними.");
+    if (saved == BackupWifi::SaveResult::Invalid)
+      return wifiReply(request, "400 Bad Request", false, "Некоректні налаштування резервної мережі.");
+    if (saved == BackupWifi::SaveResult::Saved)
+      web.log_.println("[Wi-Fi] Налаштування резервної мережі збережено у NVS. Пароль не виводиться.");
+    return wifiReply(request, "200 OK", true, next.enabled
+        ? "Резервну мережу збережено. Вона використовуватиметься при наступному підключенні; поточне з'єднання не розривається."
+        : "Резервну мережу вимкнено, її збережені реквізити очищено.");
   }
 
   static esp_err_t historyHandler(httpd_req_t *request) {
@@ -311,9 +438,11 @@ class DiagnosticWeb {
 
   DiagnosticLog &log_;
   DiagnosticSnapshot &snapshot_;
+  BackupWifiSettings &wifiSettings_;
   httpd_handle_t server_ = nullptr;
   QueueHandle_t connectionChanges_ = nullptr;
   portMUX_TYPE stateMux_ = portMUX_INITIALIZER_UNLOCKED;
   bool ready_ = false;
+  bool mdnsReady_ = false;
   OtaUpdate ota_;
 };
