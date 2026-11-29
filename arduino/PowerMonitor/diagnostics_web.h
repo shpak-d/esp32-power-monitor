@@ -11,12 +11,15 @@
 #include "diagnostics_page.h"
 #include "ota_update.h"
 #include "backup_wifi_runtime.h"
+#include "telegram_users_runtime.h"
+#include "telegram_access.h"
 
 // HTTP працює у власному завданні ESP-IDF. Повільний телефон не затримує ADC.
 class DiagnosticWeb {
  public:
-  DiagnosticWeb(DiagnosticLog &log, DiagnosticSnapshot &snapshot, BackupWifiSettings &wifiSettings)
-      : log_(log), snapshot_(snapshot), wifiSettings_(wifiSettings), ota_(log) {}
+  DiagnosticWeb(DiagnosticLog &log, DiagnosticSnapshot &snapshot, BackupWifiSettings &wifiSettings,
+                TelegramUserSettings &users)
+      : log_(log), snapshot_(snapshot), wifiSettings_(wifiSettings), users_(users), ota_(log) {}
 
   bool otaEnabled() const { return ota_.enabled(); }
   bool otaBusy() { return ota_.busy(); }
@@ -134,18 +137,18 @@ class DiagnosticWeb {
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 2;
     config.send_wait_timeout = 2;
-    config.max_uri_handlers = 8;
+    config.max_uri_handlers = 10;
     const esp_err_t started = httpd_start(&server_, &config);
     if (started != ESP_OK) {
       log_.printf("[Журнал] HTTP: %s; вільна RAM=%u.\n", esp_err_to_name(started), ESP.getFreeHeap());
       return false;
     }
-    const char *paths[] = {"/", "/api/status", "/api/logs", "/logs.txt", "/api/update", "/history.json", "/api/wifi", "/api/wifi"};
-    esp_err_t (*handlers[])(httpd_req_t *) = {pageHandler, statusHandler, logsHandler, downloadHandler, updateHandler, historyHandler, wifiReadHandler, wifiSaveHandler};
+    const char *paths[] = {"/", "/api/status", "/api/logs", "/logs.txt", "/api/update", "/history.json", "/api/wifi", "/api/wifi", "/api/telegram/users", "/api/telegram/users"};
+    esp_err_t (*handlers[])(httpd_req_t *) = {pageHandler, statusHandler, logsHandler, downloadHandler, updateHandler, historyHandler, wifiReadHandler, wifiSaveHandler, usersReadHandler, usersSaveHandler};
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
       httpd_uri_t uri{};
       uri.uri = paths[i];
-      uri.method = (i == 4 || i == 7) ? HTTP_POST : HTTP_GET;
+      uri.method = (i == 4 || i == 7 || i == 9) ? HTTP_POST : HTTP_GET;
       uri.handler = handlers[i];
       uri.user_ctx = this;
       if (httpd_register_uri_handler(server_, &uri) != ESP_OK) {
@@ -205,6 +208,10 @@ class DiagnosticWeb {
     doc["last_sent_event"] = status.lastSentEvent;
     doc["unconfirmed_events"] = status.unconfirmedEvents;
     doc["user_subscribed"] = status.userSubscribed;
+    doc["configured_users"] = status.configuredUsers;
+    doc["enabled_users"] = status.enabledUsers;
+    doc["outbox_available"] = status.outboxAvailable;
+    doc["outbox_dirty"] = status.outboxDirty;
     doc["next_attempt_ms"] = status.nextAttemptInMs;
     doc["queued"] = status.pendingEvents;
     doc["dropped"] = status.droppedEvents;
@@ -320,6 +327,84 @@ class DiagnosticWeb {
     return wifiReply(request, "200 OK", true, next.enabled
         ? "Резервну мережу збережено. Вона використовуватиметься при наступному підключенні; поточне з'єднання не розривається."
         : "Резервну мережу вимкнено, її збережені реквізити очищено.");
+  }
+
+  static esp_err_t usersReply(httpd_req_t *request, const char *message = "") {
+    auto &web = self(request);
+    const auto settings = web.users_.read();
+    JsonDocument doc;
+    doc["ok"] = true;
+    doc["message"] = message;
+    doc["storage_available"] = settings.available;
+    doc["capacity"] = TelegramUsers::CAPACITY;
+    char id[24];
+    snprintf(id, sizeof(id), "%" PRId64, web.users_.adminId());
+    doc["admin_id"] = id;
+    JsonArray users = doc["users"].to<JsonArray>();
+    for (const auto &user : settings.record.users) {
+      if (!user.id) continue;
+      auto row = users.add<JsonObject>();
+      snprintf(id, sizeof(id), "%" PRId64, user.id);
+      row["id"] = id;
+      row["enabled"] = user.enabled != 0;
+      row["started"] = user.started != 0;
+    }
+    String body;
+    serializeJson(doc, body);
+    headers(request, "application/json; charset=utf-8");
+    return httpd_resp_send(request, body.c_str(), body.length());
+  }
+
+  static esp_err_t usersReadHandler(httpd_req_t *request) {
+    if (!wifiAuthorized(request)) return ESP_OK;
+    return usersReply(request);
+  }
+
+  static esp_err_t usersSaveHandler(httpd_req_t *request) {
+    if (!wifiAuthorized(request)) return ESP_OK;
+    auto &web = self(request);
+    if (web.otaBusy()) return wifiReply(request, "409 Conflict", false, "Дочекайтеся завершення OTA.");
+    if (!request->content_len || request->content_len > 256)
+      return wifiReply(request, "400 Bad Request", false, "Некоректний розмір запиту.");
+    char body[257];
+    size_t received = 0;
+    while (received < request->content_len) {
+      const int bytes = httpd_req_recv(request, body + received, request->content_len - received);
+      if (bytes <= 0) return wifiReply(request, "400 Bad Request", false, "Запит отримано не повністю.");
+      received += static_cast<size_t>(bytes);
+    }
+    body[received] = '\0';
+    JsonDocument doc;
+    if (deserializeJson(doc, body, received, DeserializationOption::NestingLimit(2)) ||
+        !doc["id"].is<const char *>() || !doc["action"].is<const char *>() ||
+        doc["id"].as<JsonString>().size() != strlen(doc["id"].as<const char *>()) ||
+        doc["action"].as<JsonString>().size() != strlen(doc["action"].as<const char *>()))
+      return wifiReply(request, "400 Bad Request", false, "ID має бути рядком із цифрами.");
+    const int64_t id = TelegramAccess::privateId(doc["id"]);
+    const char *action = doc["action"];
+    TelegramUsers::Operation operation;
+    if (strcmp(action, "add") == 0) operation = TelegramUsers::Operation::Add;
+    else if (strcmp(action, "set") == 0) operation = TelegramUsers::Operation::Enable;
+    else if (strcmp(action, "remove") == 0) operation = TelegramUsers::Operation::Remove;
+    else return wifiReply(request, "400 Bad Request", false, "Невідома дія.");
+    if (operation != TelegramUsers::Operation::Remove && !doc["enabled"].is<bool>())
+      return wifiReply(request, "400 Bad Request", false, "Вкажіть стан користувача.");
+    const auto result = web.users_.update(operation, id, doc["enabled"] | false);
+    using TelegramUsers::Result;
+    switch (result) {
+      case Result::Saved:
+      case Result::Unchanged:
+        web.log_.println("[Telegram] Список користувачів оновлено через вебінтерфейс.");
+        return usersReply(request, operation == TelegramUsers::Operation::Remove ? "Користувача видалено; його черга очищується."
+            : operation == TelegramUsers::Operation::Enable && !doc["enabled"].as<bool>()
+              ? "Користувача вимкнено; його черга очищується." : "Збережено. Для першої активації користувач має надіслати /start боту.");
+      case Result::AdminLocked: return wifiReply(request, "403 Forbidden", false, "Адміністратор закріплений; його не можна змінити.");
+      case Result::Duplicate: return wifiReply(request, "409 Conflict", false, "Цей ID уже доданий.");
+      case Result::Full: return wifiReply(request, "409 Conflict", false, "Доступно до 7 звичайних користувачів.");
+      case Result::NotFound: return wifiReply(request, "404 Not Found", false, "Користувача не знайдено.");
+      case Result::Invalid: return wifiReply(request, "400 Bad Request", false, "Введіть додатний Telegram ID із цифр.");
+      default: return wifiReply(request, "503 Service Unavailable", false, "Не вдалося записати у NVS. Зміни не застосовані.");
+    }
   }
 
   static esp_err_t historyHandler(httpd_req_t *request) {
@@ -441,6 +526,7 @@ class DiagnosticWeb {
   DiagnosticLog &log_;
   DiagnosticSnapshot &snapshot_;
   BackupWifiSettings &wifiSettings_;
+  TelegramUserSettings &users_;
   httpd_handle_t server_ = nullptr;
   QueueHandle_t connectionChanges_ = nullptr;
   portMUX_TYPE stateMux_ = portMUX_INITIALIZER_UNLOCKED;

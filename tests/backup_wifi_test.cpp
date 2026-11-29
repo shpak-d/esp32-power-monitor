@@ -53,7 +53,7 @@ int main() {
   assert(disabled.save(next) == SaveResult::Unchanged && PreferencesStub::writes == writes);
 
   // Неповний або несумісний запис не відкриває випадкову мережу.
-  PreferencesStub::length = sizeof(Record) - 1;
+  PreferencesStub::record("backup-wifi", "settings").resize(sizeof(Record) - 1);
   Storage damaged;
   damaged.begin("", "");
   assert(!damaged.stored() && !damaged.current().enabled);

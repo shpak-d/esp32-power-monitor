@@ -108,6 +108,10 @@ struct DiagnosticStatus {
   uint32_t lastSentEvent = 0;
   uint32_t unconfirmedEvents = 0;
   bool userSubscribed = false;
+  uint32_t configuredUsers = 0;
+  uint32_t enabledUsers = 0;
+  bool outboxAvailable = false;
+  bool outboxDirty = false;
   int32_t rssi = 0;
   int32_t lastHttpCode = 0;
   int32_t lastApiCode = 0;
@@ -118,7 +122,7 @@ struct DiagnosticStatus {
   bool backupWifiConfigured = false;
   bool backupWifiStored = false;
   uint8_t wifiNetwork = 0;
-  char firmwareVersion[24] = "2026.11.29.2";
+  char firmwareVersion[24] = "2026.11.29.3";
   bool timeReady = false;
   bool telegramConfigured = false;
   bool telegramInFlight = false;

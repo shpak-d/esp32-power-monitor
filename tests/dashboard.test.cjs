@@ -7,6 +7,96 @@ const vm = require('node:vm');
 const page = fs.readFileSync(path.join(__dirname, '../include/diagnostics_page.h'), 'utf8');
 const script = page.match(/<script>([\s\S]*?)<\/script>/)[1];
 
+test('Усі ID, які використовує скрипт, присутні у HTML', () => {
+  const ids = [...page.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
+  assert.equal(new Set(ids).size, ids.length);
+  for (const match of script.matchAll(/\$\('([^']+)'\)/g)) assert.ok(ids.includes(match[1]), match[1]);
+});
+
+async function loadUsers(app) {
+  app.elements.get('usersAdminPassword').value = 'example-admin-password';
+  await app.elements.get('usersRead').listeners.click();
+}
+
+test('Telegram ID показуються лише після захищеного завантаження списку', async () => {
+  const app = await dashboard();
+  assert.ok(!app.requests.includes('/api/telegram/users'));
+  await app.elements.get('usersRead').listeners.click();
+  assert.ok(!app.requests.includes('/api/telegram/users'));
+  await loadUsers(app);
+  const request = app.requestDetails.at(-1);
+  assert.equal(request.url, '/api/telegram/users');
+  assert.equal(request.init.method, 'GET');
+  assert.equal(request.init.headers.Authorization, 'Basic ' + btoa('admin:example-admin-password'));
+  const rows = app.elements.get('usersList').children;
+  assert.match(rows[0].textContent, /10001.*закріплений/);
+  assert.equal(rows[0].querySelectorAll().length, 0);
+  assert.equal(rows[1].querySelectorAll().length, 2);
+});
+
+test('Додавання передає ID рядком і показує очікування /start', async () => {
+  const app = await dashboard({users: []});
+  app.elements.get('usersAdminPassword').value = 'example-admin-password';
+  app.elements.get('usersId').value = '30003';
+  app.elements.get('usersEnabled').checked = false;
+  await app.elements.get('usersForm').listeners.submit({preventDefault() {}});
+  assert.deepEqual(JSON.parse(app.requestDetails.at(-1).init.body), {action: 'add', id: '30003', enabled: false});
+  assert.equal(app.elements.get('usersAdminPassword').value, '');
+  assert.equal(app.elements.get('usersId').value, '');
+  const row = app.elements.get('usersList').children[1];
+  assert.match(row.children[0].children[1].textContent, /30003.*вимкнений/);
+  assert.equal(row.querySelectorAll()[0].checked, false);
+});
+
+test('Вимикач і видалення користувача зберігаються через API', async () => {
+  const app = await dashboard();
+  await loadUsers(app);
+  let row = app.elements.get('usersList').children[1];
+  const toggle = row.querySelectorAll()[0];
+  toggle.checked = false;
+  await toggle.listeners.change();
+  assert.deepEqual(JSON.parse(app.requestDetails.at(-1).init.body), {action: 'set', id: '20002', enabled: false});
+  row = app.elements.get('usersList').children[1];
+  assert.equal(row.querySelectorAll()[0].checked, false);
+  assert.match(row.children[0].children[1].textContent, /вимкнений/);
+  app.elements.get('usersAdminPassword').value = 'example-admin-password';
+  await row.querySelectorAll()[1].click();
+  assert.deepEqual(JSON.parse(app.requestDetails.at(-1).init.body), {action: 'remove', id: '20002'});
+  assert.equal(app.elements.get('usersList').children.length, 1);
+});
+
+test('Помилка авторизації повертає вимикач у попереднє положення', async () => {
+  const app = await dashboard();
+  await loadUsers(app);
+  app.setUsersError(403, {ok: false, message: 'Неправильний пароль.'});
+  const row = app.elements.get('usersList').children[1];
+  const toggle = row.querySelectorAll()[0];
+  toggle.checked = false;
+  await toggle.listeners.change();
+  assert.equal(toggle.checked, true);
+  assert.match(row.children[0].children[1].textContent, /активний/);
+  assert.equal(app.elements.get('usersMessage').textContent, 'Неправильний пароль.');
+  assert.equal(app.elements.get('usersAdminPassword').value, '');
+  assert.ok(!app.elements.get('usersAdd').disabled);
+});
+
+test('Некоректний Telegram ID не надсилається', async () => {
+  const app = await dashboard();
+  app.elements.get('usersAdminPassword').value = 'example-admin-password';
+  for (const id of ['-1', '0', '1.5', 'abc', '9007199254740992']) {
+    app.elements.get('usersId').value = id;
+    await app.elements.get('usersForm').listeners.submit({preventDefault() {}});
+  }
+  assert.ok(!app.requests.includes('/api/telegram/users'));
+});
+
+test('Недоступна NVS блокує зміни користувачів, але дозволяє прочитати список', async () => {
+  const app = await dashboard({usersResponse: {ok: true, storage_available: false, admin_id: '10001', users: []}});
+  await loadUsers(app);
+  assert.equal(app.elements.get('usersAdd').disabled, true);
+  assert.equal(app.elements.get('usersRead').disabled, false);
+});
+
 // Мінімальний DOM перевіряє видимий результат справжнього коду сторінки.
 async function dashboard(options = {}) {
   const elements = new Map();
@@ -33,22 +123,36 @@ async function dashboard(options = {}) {
   let fail = false;
   let hang = false;
   let selectionUsed = false;
+  function element(tag = 'div') {
+    return {tag, textContent: '', className: '', checked: false, scrollTop: 0,
+      scrollHeight: 500, listeners: {}, value: '', files: [], hidden: true, children: [],
+      focus() {}, select() { selectionUsed = true; }, setSelectionRange() {},
+      addEventListener(event, callback) { this.listeners[event] = callback; },
+      setAttribute(name, value) { this[name] = value; },
+      appendChild(child) { this.children.push(child); },
+      replaceChildren(...children) { this.children = children; },
+      querySelectorAll() { return this.children.flatMap(child =>
+        (['input', 'button'].includes(child.tag) ? [child] : []).concat(child.querySelectorAll())); },
+      click() { if (this.tag === 'a') downloads.push(objectUrls.get(this.href));
+        else return this.listeners.click?.(); }, remove() {},
+    };
+  }
   const document = {
-    getElementById(id) {
-      if (!elements.has(id)) elements.set(id, {
-        textContent: '', className: '', checked: id === 'follow', scrollTop: 0,
-        scrollHeight: 500, listeners: {}, value: id === 'otaUser' ? 'admin' : '', files: [], hidden: true,
-        focus() {}, select() { selectionUsed = true; }, setSelectionRange() {},
-        addEventListener(event, callback) { this.listeners[event] = callback; },
-      });
-      return elements.get(id);
-    },
+    getElementById(id) { if (!elements.has(id)) throw new Error('Missing DOM ID: ' + id); return elements.get(id); },
     createRange() { return {selectNodeContents() { selectionUsed = true; }}; },
     body: {appendChild() {}},
     execCommand() { return options.copyResult === true; },
-    createElement() { return {click() { downloads.push(objectUrls.get(this.href)); }, remove() {}}; },
+    createElement: element,
   };
-  for (const match of page.matchAll(/\bid="([^"]+)"/g)) document.getElementById(match[1]);
+  for (const match of page.matchAll(/\bid="([^"]+)"/g)) {
+    const node = element();
+    node.checked = ['follow', 'usersEnabled'].includes(match[1]);
+    if (['otaUser', 'wifiAdminUser', 'usersAdminUser'].includes(match[1])) node.value = 'admin';
+    elements.set(match[1], node);
+  }
+  let usersHttp = options.usersHttp, usersResponse = options.usersResponse;
+  let usersHttp = options.usersHttp, usersResponse = options.usersResponse;
+  let users = structuredClone(options.users || [{id: '20002', enabled: true, started: true}]);
   class FakeXHR {
     constructor() { this.upload = {}; this.headers = {}; }
     open(method, url) { this.method = method; this.url = url; }
@@ -77,6 +181,18 @@ async function dashboard(options = {}) {
         const error = new Error('Час вичерпано'); error.name = 'AbortError'; reject(error);
       }, {once: true}));
       if (fail === true || (fail === 'logs' && url.startsWith('/api/logs'))) throw new Error('Мережа недоступна');
+      if (url === '/api/telegram/users') {
+        if (init.method === 'POST' && !usersHttp) {
+          const payload = JSON.parse(init.body);
+          if (payload.action === 'set') users.find(user => user.id === payload.id).enabled = payload.enabled;
+          if (payload.action === 'remove') users = users.filter(user => user.id !== payload.id);
+          if (payload.action === 'add') users.push({id: payload.id, enabled: payload.enabled, started: false});
+        }
+        const data = usersResponse || {ok: true, storage_available: true, admin_id: '10001', capacity: 7,
+          users, message: init.method === 'POST' ? 'Збережено.' : ''};
+        return {ok: !usersHttp || usersHttp === 200, status: usersHttp || 200,
+          async json() { return structuredClone(data); }};
+      }
       if (url === '/api/wifi') {
         const result = init.method === 'GET'
           ? {ok: true, enabled: true, ssid: 'Example reserve', password_set: true, storage_available: true}
@@ -93,6 +209,8 @@ async function dashboard(options = {}) {
   await new Promise(resolve => setImmediate(resolve));
   return {
     elements, requests, requestDetails, downloads, uploads,
+    setUsersError(code, response) { usersHttp = code; usersResponse = response; },
+    setUsersError(code, response) { usersHttp = code; usersResponse = response; },
     setStatus(value) { status = {...status, ...value}; },
     setLogs(value) { logs = value; },
     setFail(value) { fail = value; },

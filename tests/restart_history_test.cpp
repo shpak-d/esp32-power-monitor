@@ -10,8 +10,7 @@ int main() {
   legacy.state = 2;
   legacy.uptimeMs = 60000;
   legacy.adcMv = 1667;
-  memcpy(PreferencesStub::data, &legacy, sizeof(legacy));
-  PreferencesStub::length = sizeof(legacy);
+  PreferencesStub::seed("power-history", "checkpoint", &legacy, sizeof(legacy));
   RestartHistory history;
   history.begin();
   assert(history.previousValid() && history.previous().bootId == 7 && history.bootId() == 8); ++checks;
@@ -25,7 +24,7 @@ int main() {
   timing.observedMinimumMs = 58000;
   assert(history.save(1, 120000, 0, 1, timing)); ++checks;
   assert(history.current().bootId == 8 && history.previous().bootId == 7 && history.bootId() == 8); ++checks;
-  assert(history.current().timing.observedMinimumMs == 58000 && PreferencesStub::length == 64); ++checks;
+  assert(history.current().timing.observedMinimumMs == 58000 && PreferencesStub::record("power-history", "checkpoint").size() == 64); ++checks;
   RestartHistory rebooted;
   rebooted.begin();
   assert(rebooted.bootId() == 9 && rebooted.previous().state == 1); ++checks;
@@ -41,8 +40,7 @@ int main() {
 
   PreferencesStub::reset();
   legacy.magic = 0;
-  memcpy(PreferencesStub::data, &legacy, sizeof(legacy));
-  PreferencesStub::length = sizeof(legacy);
+  PreferencesStub::seed("power-history", "checkpoint", &legacy, sizeof(legacy));
   RestartHistory invalid;
   invalid.begin();
   assert(!invalid.previousValid() && !invalid.currentValid() && invalid.bootId() == 1); ++checks;

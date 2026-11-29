@@ -62,6 +62,7 @@ class RestartHistory {
 
   bool save(uint32_t state, uint64_t now, uint32_t adcMv, uint32_t queuedEvents,
             const PowerTiming::SavedTiming &timing) {
+    if (!available_) available_ = preferences_.begin("power-history", false);
     if (!available_) return false;
     PowerCheckpoint record;
     record.bootId = bootId();
@@ -77,6 +78,22 @@ class RestartHistory {
   }
 
   bool available() const { return available_; }
+  // Журнал подій зберігає стан атомарно з чергою; компактна 5-хвилинна
+  // контрольна точка може бути новішою або старішою за нього.
+  void restoreLatest(const PowerCheckpoint &record) {
+    if (record.magic != 0x504f5752 || record.version != 2 || record.state < 1 || record.state > 2) return;
+    if (!previousValid_ || record.bootId > previous_.bootId ||
+        (record.bootId == previous_.bootId && record.uptimeMs > previous_.uptimeMs)) {
+      previous_ = record;
+      previousValid_ = true;
+      current_ = record;
+      currentValid_ = true;
+    }
+  }
+  void acceptJournalCheckpoint(const PowerCheckpoint &record) {
+    current_ = record;
+    currentValid_ = true;
+  }
   bool previousValid() const { return previousValid_; }
   const PowerCheckpoint &previous() const { return previous_; }
   bool currentValid() const { return currentValid_; }

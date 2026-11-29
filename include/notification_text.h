@@ -8,7 +8,7 @@
 
 namespace NotificationText {
 
-enum class EventType : uint8_t { StartupPresent, PowerLost, PowerRestored };
+enum class EventType : uint8_t { StartupPresent, PowerLost, PowerRestored, StartupAbsent };
 
 // Середина меж без переповнення uint64_t. Нижня межа не перетворюється на середнє.
 inline uint64_t representativeMs(const PowerTiming::Estimate &estimate) {
@@ -57,6 +57,10 @@ inline void message(EventType event, const PowerTiming::Estimate &period, bool h
                     char *text, size_t capacity, bool afterRestart = false) {
   if (event == EventType::StartupPresent) {
     snprintf(text, capacity, "🟢 Електропостачання є.\nМонітор запущено.");
+    return;
+  }
+  if (event == EventType::StartupAbsent) {
+    snprintf(text, capacity, "🔴 Електропостачання відсутнє.\nМонітор запущено.");
     return;
   }
   // Середина широкого діапазону після скидання не є виміряною тривалістю.

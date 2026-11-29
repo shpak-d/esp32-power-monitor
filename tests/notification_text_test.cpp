@@ -46,7 +46,7 @@ int main() {
   assert(strstr(text, "ESP") == nullptr && strstr(text, "http") == nullptr && strstr(text, "NVS") == nullptr); ++checks;
   NotificationText::estimate(Estimate(Precision::Range, 10000, 50000), text, sizeof(text));
   assert(strcmp(text, "приблизно 30 с") == 0); ++checks;
-  assert(HistoryConfig::CHECKPOINT_INTERVAL_MS == 0); ++checks;
+  assert(HistoryConfig::CHECKPOINT_INTERVAL_MS == 300000); ++checks;
   // Регресія з реального тесту: спостережено 20 с, після скидання можливий
   // діапазон до 2 хв 17 с. Середина не повинна видаватися за виміряну хвилину.
   NotificationText::message(EventType::PowerRestored, Estimate(Precision::Range, 20600, 137000),

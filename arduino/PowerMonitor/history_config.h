@@ -3,10 +3,9 @@
 #include <stdint.h>
 
 namespace HistoryConfig {
-// Час накопичується в RAM. 0 вимикає періодичні записи: NVS оновлюється
-// при підтвердженні стану/переходу та після першої синхронізації NTP.
-// За потреби точніших меж після повного скидання можна задати, наприклад, 3600000.
-constexpr uint32_t CHECKPOINT_INTERVAL_MS = 0;
+// Компактна контрольна точка 64 байти раз на 5 хвилин. Черга зберігається
+// окремо тільки при зміні подій/адресатів/підтверджень, не кожні 5 хвилин.
+constexpr uint32_t CHECKPOINT_INTERVAL_MS = 300000;
 inline bool checkpointDue(bool dirty, uint64_t now, uint64_t lastSave,
                           uint32_t interval = CHECKPOINT_INTERVAL_MS) {
   return dirty || (interval != 0 && now - lastSave >= interval);

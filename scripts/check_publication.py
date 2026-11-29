@@ -4,7 +4,7 @@ import re
 import subprocess
 
 root = Path(__file__).resolve().parents[1]
-paths = subprocess.check_output(["git", "diff", "--cached", "--name-only", "-z"], cwd=root).decode().split("\0")
+paths = subprocess.check_output(["git", "diff", "--cached", "--name-only", "--diff-filter=ACMRT", "-z"], cwd=root).decode().split("\0")
 paths = [p for p in paths if p]
 if not paths:
     raise SystemExit("Nothing staged: stage the intended source files before auditing.")

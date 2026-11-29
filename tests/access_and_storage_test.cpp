@@ -32,9 +32,9 @@ int main() {
   assert(primary.retry(0, false) == 0);
   assert(backup.first() == 1 && backup.retry(1, false) == 1);
 
-  assert(HistoryConfig::CHECKPOINT_INTERVAL_MS == 0);
+  assert(HistoryConfig::CHECKPOINT_INTERVAL_MS == 300000);
   assert(!HistoryConfig::checkpointDue(false, 300000, 2000));
-  assert(!HistoryConfig::checkpointDue(false, 8640000000ULL, 2000));
+  assert(HistoryConfig::checkpointDue(false, 302000, 2000));
   assert(HistoryConfig::checkpointDue(true, 3000, 2000));
   assert(!HistoryConfig::checkpointDue(false, 3601999, 2000, 3600000));
   assert(HistoryConfig::checkpointDue(false, 3602000, 2000, 3600000));
