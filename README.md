@@ -12,7 +12,7 @@ src/main.cpp               — вимірювання, автомат стані
 include/config.h.example   — шаблон секретів і налаштувань
 include/config.h           — ваша локальна копія; не потрапляє в Git
 include/config.access.h.example — шаблон ролей Telegram
-include/config.access.h    — локальні ID адміністратора й користувача; поза Git
+include/config.access.h    — локальний ID закріпленого адміністратора; поза Git
 include/telegram_access.h  — перевірка ролей і дозволених команд
 include/telegram_users*.h — список і перемикачі доступу користувачів у NVS
 include/power_event.h, power_outbox.h — події та стійка до перезапуску черга
